@@ -87,6 +87,9 @@ public sealed class MrPackInstallerService
     {
         var dotMc = installRoot ?? settings.DotMinecraft;
         Directory.CreateDirectory(dotMc);
+        // 入口先把「包是什么、要装到哪、要做什么」一次记全：排障时这一行就能对上用户手里的包
+        var totalSw = System.Diagnostics.Stopwatch.StartNew();
+        var packSizeMb = new FileInfo(mrpackPath).Length / 1048576.0;
 
         // 只读 zip 里的索引，不解压整包
         MrPackIndex index;
@@ -95,11 +98,29 @@ public sealed class MrPackInstallerService
             index = ReadIndex(zip)
                     ?? throw new InvalidOperationException("不是有效的 .mrpack 整合包（缺少 modrinth.index.json）");
         }
+        var depsText = string.Join("，", index.Dependencies.Select(kv => $"{kv.Key}={kv.Value}"));
+        LauncherLog.Write("mrpack",
+            $"开始安装：{Path.GetFileName(mrpackPath)}（{packSizeMb:F1} MB）→ {dotMc}"
+            + $"；依赖 [{depsText}]；索引文件 {index.Files.Count} 个"
+            + $"（{index.Files.Sum(f => Math.Max(f.Size, 0)) / 1048576.0:F1} MB）");
+        foreach (var f in index.Files)
+        {
+            // 索引逐条目走 Trace：路径 / 体积 / 哈希有无 / 下载地址数 / 客户端 env ——「少装了哪个 mod」全靠它对
+            LauncherLog.Trace("mrpack",
+                $"索引条目：{f.Path}（{f.Size} B，sha1={(string.IsNullOrWhiteSpace(f.Hashes?.Sha1) ? "无" : "有")}"
+                + $"，下载地址 {f.Downloads.Count} 个，env={f.Env?.Client ?? "默认"}）");
+        }
 
         // 1. 批量下载声明的文件（mod / resourcepack / shader 等，按 index 相对路径落位）。
         //    env.client == unsupported 的是服务端专属文件，客户端不装（装了部分 mod 直接崩）。
         var files = (IReadOnlyList<MrPackFile>)index.Files
             .Where(f => f.Downloads.Count > 0 && f.Env?.Client != "unsupported").ToList();
+        // 被 env 过滤掉的条目要留痕：作者标记为服务端专属的 mod 不装是有意为之，
+        // 但排障时必须能看出「索引里有、本地没有」是因为这个
+        var serverOnly = index.Files.Count - files.Count;
+        if (serverOnly > 0)
+            LauncherLog.Debug("mrpack",
+                $"env 过滤：{serverOnly} 个条目为服务端专属（env.client=unsupported），客户端不装");
         var batch = new List<(string Url, string Dest, string? Sha1, long Size)>(files.Count);
         var alternatives = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
         foreach (var f in files)
@@ -112,10 +133,19 @@ public sealed class MrPackInstallerService
             }
             batch.Add((f.Downloads[0], dest, f.Hashes?.Sha1, f.Size));
             if (f.Downloads.Count > 1) alternatives[dest] = f.Downloads.Skip(1).ToList();
+            LauncherLog.Trace("mrpack",
+                $"下载计划：{f.Path} ← {f.Downloads[0]}（{f.Size} B，"
+                + $"sha1={(string.IsNullOrWhiteSpace(f.Hashes?.Sha1) ? "无" : "有")}"
+                + $"，备选 {Math.Max(0, f.Downloads.Count - 1)} 个）");
         }
         if (batch.Count > 0)
         {
+            var dlSw = System.Diagnostics.Stopwatch.StartNew();
+            var dlBytes = batch.Sum(b => Math.Max(b.Size, 0));
             status?.Report($"正在下载整合包文件（{batch.Count} 个）…");
+            LauncherLog.Write("mrpack",
+                $"下载阶段开始：{batch.Count} 个文件 {dlBytes / 1048576.0:F1} MB"
+                + $"（并发 {settings.DownloadConcurrency}，重试上限 {settings.DownloadMaxRetries}）");
             // sha512 映射：下载层只认 sha1，这里额外按落盘文件补一道 sha512 校验
             // （新版 Modrinth 索引给的是 sha512，PrismLauncher 也用它）
             var sha512Map = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -136,6 +166,14 @@ public sealed class MrPackInstallerService
                 .Where(b => b.Item1 is not null)
                 .Select(b => (b.Item1!, b.Dest, b.Sha1, b.Size))
                 .ToList();
+            // 主地址一批跑完后的对账：缺了哪些文件要记录在案（备选源也失败时排障有据可查）
+            var stillMissing = batch.Where(b => !File.Exists(b.Dest)).ToList();
+            if (stillMissing.Count > 0)
+            {
+                foreach (var m in stillMissing)
+                    LauncherLog.Write("mrpack", $"主地址未落地：{Path.GetFileName(m.Dest)}"
+                        + $"（{m.Size / 1048576.0:F1} MB）← {m.Url}");
+            }
             if (missing.Count > 0)
             {
                 status?.Report($"正在用备用地址补拉 {missing.Count} 个文件…");
@@ -143,6 +181,10 @@ public sealed class MrPackInstallerService
                 await _downloader.DownloadBatchAsync(missing, "整合包文件（备用地址）",
                     settings.DownloadConcurrency, settings.DownloadMaxRetries, progress, ct);
             }
+            dlSw.Stop();
+            var gotFiles = batch.Count(b => File.Exists(b.Dest));
+            LauncherLog.Write("mrpack",
+                $"下载阶段完成：{gotFiles}/{batch.Count} 个文件，{dlSw.Elapsed.TotalSeconds:F1}s");
         }
 
         // 2. overrides/ 与 client-overrides/ 直接解压到实例根（客户端专用覆盖后写，优先级更高）
@@ -151,8 +193,12 @@ public sealed class MrPackInstallerService
         //    把同一份数据写了两遍磁盘，几百 MB 的包要几分钟。
         status?.Report("正在应用整合包覆盖文件…");
         var applied = PackZip.ExtractPrefixes(mrpackPath, dotMc, OverridePrefixes);
+        totalSw.Stop();
         if (applied > 0)
             LauncherLog.Write("mrpack", $"已应用 {applied} 个覆盖文件");
+        LauncherLog.Write("mrpack",
+            $"安装结束：下载 {batch.Count} 个 + 覆盖 {applied} 个，共 {totalSw.Elapsed.TotalSeconds:F1}s"
+            + $"（mc={index.Dependencies.GetValueOrDefault("minecraft") ?? "?"}）");
 
         return new MrPackInstallResult(
             index.Dependencies.GetValueOrDefault("minecraft") ?? "",

@@ -1,4 +1,4 @@
-// 主机级并行度调节器：不同 CDN 对并发连接数的容忍度差一个数量级。
+﻿// 主机级并行度调节器：不同 CDN 对并发连接数的容忍度差一个数量级。
 //
 // 实测（2026-09-21，BMCLAPI 22 MB 客户端 jar）：
 //   · 8 条并发分片 → 前 9 个请求正常，随后整批 429（Too Many Requests），连整文件兜底也被牵连；
@@ -37,19 +37,29 @@ internal static class ParallelGovernor
     /// <para>官方 CDN 按连接限速，4 条要「连续成功 8 次 +1」爬到 16 要等好几轮，
     /// 一个大文件下完都爬不到 —— 实测那样每个文件只用了 4 条连接，白丢一半带宽。</para>
     /// </summary>
-    private static int StartFor(string? host) =>
-        host is not null && DownloadSourceRegistry.IsMojangHost(host)
-            ? Math.Min(8, ChunkedFileDownloader.MaxWorkersPerMojangFile)
-            : StartLimit;
+    private static int StartFor(string? host)
+    {
+        if (host is not null && DownloadSourceRegistry.IsMojangHost(host))
+            return Math.Min(8, ChunkedFileDownloader.MaxWorkersPerMojangFile);
+        // 公共内容 CDN（Modrinth / CurseForge）起步就给 8：按连接限速的 CDN 高并发安全，
+        // 而且单个 mod 文件通常只有十几片 —— 从 4 爬升到上限要 32 次连续成功，文件跑完了还没爬上去
+        if (host is not null && DownloadSourceRegistry.IsPublicCdnHost(host))
+            return Math.Min(8, ChunkedFileDownloader.MaxPublicCdnWorkersPerFile);
+        return StartLimit;
+    }
 
     /// <summary>
     /// 该主机允许放开到多少条：Mojang 官方 CDN 16 条（实测连接数就是它的主要提速手段，
     /// 32 条也不限流），镜像仍是 8 条（网关按 IP 限流，8 条以上直接 429）。
     /// </summary>
-    private static int MaxFor(string? host) =>
-        host is not null && DownloadSourceRegistry.IsMojangHost(host)
-            ? ChunkedFileDownloader.MaxWorkersPerMojangFile
-            : ChunkedFileDownloader.MaxWorkersPerFile;
+    private static int MaxFor(string? host)
+    {
+        if (host is not null && DownloadSourceRegistry.IsMojangHost(host))
+            return ChunkedFileDownloader.MaxWorkersPerMojangFile;
+        if (host is not null && DownloadSourceRegistry.IsPublicCdnHost(host))
+            return ChunkedFileDownloader.MaxPublicCdnWorkersPerFile;
+        return ChunkedFileDownloader.MaxWorkersPerFile;
+    }
 
     /// <summary>当前推荐的并发连接数（1..该主机上限）</summary>
     public static int LimitFor(string? host) =>

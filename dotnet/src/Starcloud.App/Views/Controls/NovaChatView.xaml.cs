@@ -79,8 +79,7 @@ public sealed partial class NovaChatView : UserControl
         {
             ChatList.ScrollIntoView(items[e.Action == NotifyCollectionChangedAction.Add ? items.Count - 1 : 0]!);
             // ScrollIntoView 是瞬移；再让滚动条自己动画收尾，读起来更顺（框架 ChangeView 的动画参数）
-            _scroll ??= FindScrollViewer(ChatList);
-            _scroll?.ChangeView(null, _scroll.ScrollableHeight, null, disableAnimation: false);
+            ScrollToEndNow(animate: true);
         });
     }
 
@@ -98,10 +97,22 @@ public sealed partial class NovaChatView : UserControl
         DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
         {
             _scrollQueued = false;
-            _scroll ??= FindScrollViewer(ChatList);
-            // 跟随增长中的元素：动画滚动会一直落后，这里直接贴底
-            _scroll?.ChangeView(null, _scroll.ScrollableHeight, null, disableAnimation: true);
+            ScrollToEndNow(animate: false);
+            // 收尾校准：ChangeView 用的 ScrollableHeight 取自 UpdateLayout 之后，
+            // 但行内容（流式文本→行高增长）到滚动条真正反映还有一拍差 ——
+            // 不补这一拍，最后一块增量会把回答尾部留在视口下沿外，看起来就是「回答错位/
+            // 被截半行」。已贴底时两次调用都是 no-op，无额外代价。
+            DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () => ScrollToEndNow(animate: false));
         });
+    }
+
+    /// <summary>贴底一步：先把新增内容强制量出来再读 ScrollableHeight，否则滚到的是旧高度。</summary>
+    private void ScrollToEndNow(bool animate)
+    {
+        _scroll ??= FindScrollViewer(ChatList);
+        if (_scroll is null) return;
+        ChatList.UpdateLayout();
+        _scroll.ChangeView(null, _scroll.ScrollableHeight, null, disableAnimation: !animate);
     }
 
     /// <summary>

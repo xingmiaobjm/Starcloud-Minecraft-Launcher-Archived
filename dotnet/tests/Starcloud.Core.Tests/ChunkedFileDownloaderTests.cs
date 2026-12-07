@@ -55,22 +55,34 @@ public class ChunkedFileDownloaderTests
     [Fact]
     public void 中等文件_按每worker约两片切分()
     {
-        // 12 MiB / (8 worker × 2 片) = 0.75 MiB 目标 → 落到 1 MiB 下限 → 12 片
+        // 12 MiB / (8 worker × 2 片) = 0.75 MiB 目标 → 按 256 KiB 对齐 → 16 片 × 768 KiB
         var plan = ChunkedFileDownloader.PlanChunks(12 * MiB);
 
-        Assert.Equal(12, plan.Count);
-        Assert.All(plan, c => Assert.Equal(1 * MiB, c.Length));
+        Assert.Equal(16, plan.Count);
+        Assert.All(plan, c => Assert.Equal(768 * 1024, c.Length));
         AssertCoverage(plan, 12 * MiB);
+    }
+
+    [Fact]
+    public void 一MiB文件也切成多片_不再单连接()
+    {
+        // 门槛下调后的核心回归：1–4 MiB 的 mod / 库文件必须有并行度
+        var plan = ChunkedFileDownloader.PlanChunks(1900 * 1024);
+
+        Assert.True(plan.Count >= 4, $"1.9 MiB 应至少 4 片，实际 {plan.Count}");
+        Assert.All(plan, c => Assert.True(c.Length >= ChunkedFileDownloader.MinChunkSize || c == plan[^1]));
+        AssertCoverage(plan, 1900 * 1024);
     }
 
     [Fact]
     public void 两端文件_首片不小于下限_末片补齐()
     {
-        var plan = ChunkedFileDownloader.PlanChunks(10 * MiB + 123);
+        var size = 10 * MiB + 123;
+        var plan = ChunkedFileDownloader.PlanChunks(size);
 
         Assert.True(plan[0].Length >= ChunkedFileDownloader.MinChunkSize);
-        Assert.Equal(123L, plan[^1].Length);
-        AssertCoverage(plan, 10 * MiB + 123);
+        Assert.True(plan[^1].Length <= plan[0].Length);
+        AssertCoverage(plan, size);
     }
 
     [Fact]
@@ -86,15 +98,15 @@ public class ChunkedFileDownloaderTests
     }
 
     [Fact]
-    public void 片大小为整MiB对齐()
+    public void 片大小为256KiB对齐()
     {
         var size = 100 * MiB + 1;
 
         var plan = ChunkedFileDownloader.PlanChunks(size);
 
-        // 除末片外，片大小都是 1 MiB 的整数倍（Range 请求对偏移更友好）
+        // 除末片外，片大小都是 256 KiB 的整数倍（Range 请求对偏移更友好）
         for (var i = 0; i < plan.Count - 1; i++)
-            Assert.Equal(0, plan[i].Length % MiB);
+            Assert.Equal(0, plan[i].Length % (256 * 1024));
         AssertCoverage(plan, size);
     }
 

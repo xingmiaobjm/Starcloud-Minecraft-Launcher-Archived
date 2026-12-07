@@ -44,6 +44,34 @@ public class MetadataFetchTests
     }
 
     [Fact]
+    public void 降级镜像排在官方之后_不再反复空撞()
+    {
+        // 用户日志（2026-11-06）：FastMinecraftMirror TLS 失败 + 上海交大 404，
+        // 每请求一次 version_manifest / 版本 json 都要先各撞一次才轮到官方。
+        var raw = new List<SourceKind>
+        {
+            SourceKind.Bmclapi, SourceKind.Fastmirror, SourceKind.Sjtu, SourceKind.Official,
+        };
+        var degraded = new HashSet<SourceKind> { SourceKind.Fastmirror, SourceKind.Sjtu };
+
+        var ordered = DownloadService.OrderMetadataPool(raw, degraded.Contains);
+
+        Assert.Equal(
+            [SourceKind.Bmclapi, SourceKind.Official, SourceKind.Fastmirror, SourceKind.Sjtu],
+            ordered);
+    }
+
+    [Fact]
+    public void 全部健康时元数据顺序保持镜像在前官方最后()
+    {
+        var raw = new List<SourceKind> { SourceKind.Bmclapi, SourceKind.Fastmirror, SourceKind.Official };
+
+        var ordered = DownloadService.OrderMetadataPool(raw, _ => false);
+
+        Assert.Equal([SourceKind.Bmclapi, SourceKind.Fastmirror, SourceKind.Official], ordered);
+    }
+
+    [Fact]
     public Task 镜像假死时元数据请求有界失败而不是永远转圈() => WithDirectHttpAsync(async () =>
     {
         var saved = DownloadService.MetadataTimeout;

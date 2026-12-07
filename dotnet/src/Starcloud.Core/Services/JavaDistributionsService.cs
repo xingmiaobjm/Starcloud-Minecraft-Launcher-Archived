@@ -105,7 +105,8 @@ public sealed class JavaDistributionsService
         {
             try
             {
-                var json = await GetAsync($"{GithubApi}/repos/alibaba/dragonwell{major}/releases/latest", ct);
+                // GitHub API 在国内常被拒/很慢：先走 gh 镜像前缀，再直连（issue：github.com:443 积极拒绝）
+                var json = await GetWithMirrorsAsync($"{GithubApi}/repos/alibaba/dragonwell{major}/releases/latest", ct);
                 using var doc = JsonDocument.Parse(json);
                 var tag = doc.RootElement.TryGetProperty("tag_name", out var t) ? t.GetString() : null;
                 var url = PickAsset(doc.RootElement, ct);
@@ -171,7 +172,7 @@ public sealed class JavaDistributionsService
         var archive = Path.Combine(LauncherPaths.JavaDir,
             $"{(release.Vendor == JavaVendor.Temurin ? "temurin" : "dragonwell")}-{release.Major}{PlatformInfo.JavaArchiveExtension}");
         status?.Report($"正在下载 {release.Display}…");
-        await _downloader.DownloadFileAsync(url, archive, null, 3, ct);
+        await JavaService.DownloadWithMirrorsAsync(_downloader, url, archive, ct);
 
         status?.Report("下载完成，正在解压…");
         if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true);
@@ -185,6 +186,31 @@ public sealed class JavaDistributionsService
             throw new InvalidOperationException("解压后未找到 bin/" + PlatformInfo.JavaExeName + "，可能下载到了错误的包");
         status?.Report($"已安装到 {folder}");
         return exe;
+    }
+
+    /// <summary>
+    /// GitHub API 请求：先走 gh 镜像前缀，再直连。
+    /// <para>国内网络/代理半开时 api.github.com 常常连不上（issue 反馈
+    /// 「由于目标计算机积极拒绝，无法连接（github.com:443）」），龙井版本列表整片查不到，
+    /// 用户看到的就是「没有可用版本」。</para>
+    /// </summary>
+    private static async Task<string> GetWithMirrorsAsync(string url, CancellationToken ct)
+    {
+        if (!url.Contains("github.com", StringComparison.OrdinalIgnoreCase))
+            return await GetAsync(url, ct);
+
+        Exception? last = null;
+        foreach (var candidate in new[] { "https://ghfast.top/" + url, "https://gh-proxy.com/" + url, url })
+        {
+            try { return await GetAsync(candidate, ct); }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex)
+            {
+                last = ex;
+                LauncherLog.Write("java", $"GitHub API 候选失败（换下一个）：{candidate} → {ex.Message}");
+            }
+        }
+        throw last ?? new InvalidOperationException("GitHub API 不可达");
     }
 
     private static async Task<string> GetAsync(string url, CancellationToken ct)

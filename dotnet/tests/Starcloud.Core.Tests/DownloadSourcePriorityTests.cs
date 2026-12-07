@@ -21,7 +21,10 @@ public class DownloadSourcePriorityTests
         // 官方恒在池尾；BMCLAPI 是官方之前的最后一个（= 镜像里最低优先级）
         Assert.Equal(SourceKind.Official, pool[^1]);
         Assert.Equal(SourceKind.Bmclapi, pool[^2]);
-        Assert.Contains(SourceKind.Sjtu, pool);
+        // SJTU 整站 404（2026-11-06 复测）已退出自动池：留在池里只会让每次元数据请求先空撞一次
+        Assert.DoesNotContain(SourceKind.Sjtu, pool);
+        // 显式选择仍然生效（与 RainYun 同样处理）
+        Assert.Equal([SourceKind.Sjtu], Registry("sjtu").RacingPool());
     }
 
     /// <summary>S3 只做极端情况兜底（用户定调 2026-11-02）：常规竞速里不该出现它。</summary>

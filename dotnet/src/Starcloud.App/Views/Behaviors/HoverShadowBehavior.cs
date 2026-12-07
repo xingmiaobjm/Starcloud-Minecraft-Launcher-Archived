@@ -386,8 +386,10 @@ public static class HoverShadowBehavior
 
     private static void OnRootPointerExited(object sender, PointerRoutedEventArgs e)
     {
-        // 指针整个移出窗口：不熄灭，全部渐弱到环境亮度——回到窗口时 OnRootPointerEntered 渐强回来
-        foreach (var state in Glowing) FadeToAmbient(state);
+        // 指针整个移出窗口：不熄灭，全部渐弱到环境亮度——回到窗口时 OnRootPointerEntered 渐强回来。
+        // 快照后遍历：FadeToAmbient 对环境光黑名单元素走 FadeOut（会从 Glowing 摘除），
+        // 原集合上边遍历边删会抛 InvalidOperationException。
+        foreach (var state in Glowing.ToList()) FadeToAmbient(state);
     }
 
     private static void OnRootSizeChanged(object sender, SizeChangedEventArgs e)
@@ -536,6 +538,12 @@ public static class HoverShadowBehavior
     /// </summary>
     private static void FadeToAmbient(State state)
     {
+        // 环境光黑名单（标题栏三连键）：离开即熄灭，不留 0.35 的常驻灰斑
+        if (state.Element is { } el && !GetAmbientEnabled(el))
+        {
+            FadeOut(state);
+            return;
+        }
         try
         {
             if (state.LayerVisual is { } layerVisual)
@@ -555,6 +563,25 @@ public static class HoverShadowBehavior
 
     /// <summary>光标离开卡片后光斑的常驻亮度（0~1）。0.35 = 隐约可见的一层暗光</summary>
     private const float AmbientOpacity = 0.35f;
+
+    /// <summary>
+    /// 该元素要不要参与「常驻环境光」（指针离开后光斑渐弱到 <see cref="AmbientOpacity"/> 而不是熄灭）。
+    /// <para>默认 true（用户要求"鼠标在窗口里阴影都生效"）。标题栏三连键这类小按钮显式关掉：
+    /// 48px 高的顶栏上留一块 0.35 的灰斑，读作「按钮背后脏了一块」而不是「环境光」——
+    /// 2026-11-07 用户截图复现：三块灰斑贴在每个图标背后，关掉后离开即熄灭。</para>
+    /// </summary>
+    public static readonly DependencyProperty AmbientEnabledProperty =
+        DependencyProperty.RegisterAttached(
+            "AmbientEnabled",
+            typeof(bool),
+            typeof(HoverShadowBehavior),
+            new PropertyMetadata(true));
+
+    public static bool GetAmbientEnabled(DependencyObject element) =>
+        (bool)element.GetValue(AmbientEnabledProperty);
+
+    public static void SetAmbientEnabled(DependencyObject element, bool value) =>
+        element.SetValue(AmbientEnabledProperty, value);
 
     /// <summary>光标进入窗口（从窗口外回来）：所有常驻暗光的层渐强回全亮</summary>
     private static void OnRootPointerEntered(object sender, PointerRoutedEventArgs e)

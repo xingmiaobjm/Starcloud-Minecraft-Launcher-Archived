@@ -2,7 +2,8 @@
 // 设计见 docs/designs/2026-09-12-multi-source-download-design.md §3.2 / §4.1
 //
 // 提速要点（2026-09-21 实测：CDN 单连接常被限到 1–3 MB/s，4 条并行能拿到 3.1×）：
-//   1. 单文件默认 8 条并发连接（原 4 条），片大小按「每 worker 约 2 片」自适应（1–8 MiB）；
+//   0. ≥ 1 MiB 就走分片（2026-11-06 由 4 MiB 下调，覆盖 1–4 MiB 的 mod / 库文件）；
+//   1. 单文件默认 8 条并发连接（官方 CDN 16 条），片大小按「每 worker 约 2 片」自适应（256 KiB–8 MiB）；
 //   2. 进程级 worker 预算 32：批量下载时不会把连接数打爆，单文件仍独占最多 8 条；
 //   3. 读缓冲 512 KiB（原 256 KiB），文件句柄带 FileOptions.Asynchronous + RandomAccess 定位写；
 //   4. 空闲看门狗一条流一个（原来每次读都新建 CTS，满速时每秒数百个定时器，见 IdleTimeout.cs）；
@@ -20,11 +21,44 @@ namespace Starcloud.Core.Services;
 /// <summary>把大文件切分成片、从多个下载源并行拉取（单源也可并行，用于提速）</summary>
 public sealed class ChunkedFileDownloader
 {
-    /// <summary>≥ 该体积才分片（小文件分片开销大于收益）</summary>
-    public const long Threshold = 4 * 1024 * 1024;
+    /// <summary>
+    /// ≥ 该体积才分片（小文件分片开销大于收益）。
+    /// <para>2026-11-06 从 4 MiB 下调到 1 MiB：市面主流启动器（PCL2 / HMCL）都在 1 MiB 上下
+    /// 就开始多连接，而启动器真正的高频下载恰恰是 1–4 MiB 的 mod / 库文件 ——
+    /// 留在 4 MiB 门槛上，这些文件永远只有一条连接，用户看到的就是「单线程」。
+    /// 实测 jna-5.13.0.jar（1.9 MB，官方 CDN 单连接被限到约 0.3 MB/s）：
+    /// 2 条连接 3.1 s、4 条 1.9 s（见 tools/bench --fetch --repeat）。</para>
+    /// </summary>
+    public const long Threshold = 1024 * 1024;
 
-    /// <summary>片大小下限：每片一条请求，片太小会让首字节/握手开销吃掉并行收益</summary>
-    public const long MinChunkSize = 1024 * 1024;
+    /// <summary>
+    /// 实际生效的分片门槛（字节）。默认 = <see cref="Threshold"/>；
+    /// 环境变量 <c>SC_CHUNK_THRESHOLD</c> 可临时覆盖，供 tools/bench 做「同一进程、同一网络下」
+    /// 的 A/B 对照（改常量就要重新编译，两组样本的时段不同，网络抖动会盖掉真实差异）。
+    /// </summary>
+    public static long EffectiveThreshold { get; } =
+        long.TryParse(Environment.GetEnvironmentVariable("SC_CHUNK_THRESHOLD"), out var custom) && custom > 0
+            ? custom
+            : Threshold;
+
+    /// <summary>
+    /// **批量下载**时的分片门槛（默认 8 MiB，远高于单文件门槛）。
+    /// <para>为什么两套门槛：批量下载已经有「多文件并行」这层并行度（安装器一次开 6–8 个文件），
+    /// 再给每个 1 MB 文件切 8 片，等于把请求数翻 8 倍、把单主机连接闸门（8 条）全占在同一个文件上，
+    /// 多文件并行反而被饿死。实测（tools/bench --version 1.20.1 --max-files 40，80.6 MB）：
+    /// 1 MiB 门槛 9.5 s / 127 次请求，8 MiB 门槛 7.7 s / 87 次请求；单文件场景则相反
+    /// （1.9 MB 文件 7.2 s → 6.3 s）。这也是 PCL2 / HMCL 的做法：批量靠文件级并行，大件才切分片。</para>
+    /// </summary>
+    public static long BatchThreshold { get; } =
+        long.TryParse(Environment.GetEnvironmentVariable("SC_CHUNK_BATCH_THRESHOLD"), out var batch) && batch > 0
+            ? batch
+            : 8 * 1024 * 1024;
+
+    /// <summary>
+    /// 片大小下限：每片一条请求，片太小会让首字节/握手开销吃掉并行收益。
+    /// 256 KiB 是「握手 ~30–80 ms + 限速源单连接 0.3 MB/s」下的盈亏平衡点。
+    /// </summary>
+    public const long MinChunkSize = 256 * 1024;
 
     /// <summary>片大小上限：再大也不会更快，只会让尾片拖长</summary>
     public const long MaxChunkSize = 8 * 1024 * 1024;
@@ -32,8 +66,17 @@ public sealed class ChunkedFileDownloader
     /// <summary>单片文件的片数上限</summary>
     public const int MaxChunks = 64;
 
+    /// <summary>片大小对齐单位（Range 请求对偏移更友好；小文件也能切出细片）</summary>
+    private const long AlignUnit = 256 * 1024;
+
     /// <summary>单文件并发分片 worker 数（镜像默认）</summary>
     public const int MaxWorkersPerFile = 8;
+
+    /// <summary>
+    /// 单文件并发分片 worker 数（公共内容 CDN）。Modrinth/CurseForge 的 CDN 按连接限速，
+    /// 16 条连接实测把 27MB 文件从 4.9 MB/s 拉满；镜像仍 8 条（网关按 IP 限流，见 MaxConnectionsPerHost）。
+    /// </summary>
+    public const int MaxPublicCdnWorkersPerFile = 16;
 
     /// <summary>
     /// 单文件 worker 的硬上限（官方 CDN 用）。PlanChunks 的夹取上界。
@@ -62,13 +105,22 @@ public sealed class ChunkedFileDownloader
 
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> HostGates = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>该主机的连接闸门容量：官方 CDN 32 条，镜像 8 条</summary>
-    internal static int GateLimitFor(string host) =>
-        DownloadSourceRegistry.IsMojangHost(host) ? MaxMojangConnectionsPerHost : MaxConnectionsPerHost;
+    /// <summary>公共内容 CDN 的单主机连接上限（Modrinth / CurseForge：按连接限速，16 条实测吃满）</summary>
+    public const int MaxPublicCdnConnectionsPerHost = 16;
 
-    /// <summary>该 URL 的单文件 worker 上限：官方 16，其它 8</summary>
-    internal static int WorkersCapFor(string url) =>
-        DownloadSourceRegistry.IsMojangUrl(url) ? MaxWorkersPerMojangFile : MaxWorkersPerFile;
+    /// <summary>该主机的连接闸门容量：官方 CDN 32 条，公共 CDN 16 条，镜像 8 条</summary>
+    internal static int GateLimitFor(string host) =>
+        DownloadSourceRegistry.IsMojangHost(host) ? MaxMojangConnectionsPerHost
+        : DownloadSourceRegistry.IsPublicCdnHost(host) ? MaxPublicCdnConnectionsPerHost
+        : MaxConnectionsPerHost;
+
+    /// <summary>该 URL 的单文件 worker 上限：官方 16，公共 CDN 16，镜像 8</summary>
+    internal static int WorkersCapFor(string url)
+    {
+        if (DownloadSourceRegistry.IsMojangUrl(url)) return MaxWorkersPerMojangFile;
+        var host = DownloadSourceRegistry.HostOf(url);
+        return DownloadSourceRegistry.IsPublicCdnHost(host) ? MaxPublicCdnWorkersPerFile : MaxWorkersPerFile;
+    }
 
     private static SemaphoreSlim HostGateOf(string host) =>
         HostGates.GetOrAdd(host, h => new SemaphoreSlim(GateLimitFor(h), GateLimitFor(h)));
@@ -105,7 +157,7 @@ public sealed class ChunkedFileDownloader
 
     /// <summary>
     /// 分片计划：区间精确覆盖 [0, size)、无重叠无空洞，片数 ≤ MaxChunks。
-    /// 目标 = 每个 worker 约 2 片（一片在跑、一片在等），片大小夹在 1–8 MiB 且按 1 MiB 对齐。
+    /// 目标 = 每个 worker 约 2 片（一片在跑、一片在等），片大小夹在 256 KiB–8 MiB。
     /// </summary>
     internal static IReadOnlyList<(long Start, long Length)> PlanChunks(long size, int workers = MaxWorkersPerFile)
     {
@@ -113,9 +165,9 @@ public sealed class ChunkedFileDownloader
 
         var w = Math.Clamp(workers, 1, MaxWorkersPerMojangFile);
         var target = (size + w * 2L - 1) / (w * 2L);
-        var chunk = AlignMiB(Math.Clamp(target, MinChunkSize, MaxChunkSize));
+        var chunk = AlignChunk(Math.Clamp(target, MinChunkSize, MaxChunkSize));
         if ((size + chunk - 1) / chunk > MaxChunks)
-            chunk = AlignMiB((size + MaxChunks - 1) / MaxChunks); // 超大文件：按片数上限均分
+            chunk = AlignChunk((size + MaxChunks - 1) / MaxChunks); // 超大文件：按片数上限均分
 
         var plan = new List<(long Start, long Length)>();
         for (long start = 0; start < size; start += chunk)
@@ -172,8 +224,8 @@ public sealed class ChunkedFileDownloader
         }
     }
 
-    private static long AlignMiB(long bytes) =>
-        (bytes + 1024 * 1024 - 1) / (1024 * 1024) * (1024 * 1024);
+    private static long AlignChunk(long bytes) =>
+        (bytes + AlignUnit - 1) / AlignUnit * AlignUnit;
 
     /// <summary>
     /// 本文件的并行连接数 = 候选源里**最宽松**的历史容忍度（再夹在 1..每文件上限内）。

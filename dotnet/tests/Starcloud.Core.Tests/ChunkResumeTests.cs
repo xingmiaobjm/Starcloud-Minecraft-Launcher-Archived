@@ -174,11 +174,12 @@ public class ChunkResumeTests
                 Assert.Equal(size, new FileInfo(dest).Length);
                 Assert.Equal(sha1, await ComputeSha1Async(dest));
 
-                // 8 MiB 分 8 片：跳过的片越多，重试时新请求越少。
+                // 片数由 PlanChunks 决定（8 MiB / 256 KiB 对齐），跳过的片越多，重试时新请求越少。
                 // （请求数会略多于片数：每轮先有一次体积 / Range 探测。）
+                var planCount = ChunkedFileDownloader.PlanChunks(size).Count;
                 var totalRequests = before + good.Requests;
-                Assert.True(good.Requests < 8 + 2,
-                    $"重试时又发了 {good.Requests} 条请求（已跳过 {before} 片）：续传没生效");
+                Assert.True(good.Requests < planCount + 2,
+                    $"重试时又发了 {good.Requests} 条请求（片数 {planCount}，已跳过 {before} 片）：续传没生效");
                 Assert.True(sw.Elapsed.TotalSeconds < 10,
                     $"续传重试耗时 {sw.Elapsed.TotalSeconds:F1}s：像是整个文件重下了");
                 Assert.True(totalRequests >= before,

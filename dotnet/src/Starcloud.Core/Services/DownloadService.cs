@@ -175,15 +175,15 @@ public sealed class DownloadService
 
     private async Task DownloadOneAsync(
         string url, string destFile, string? sha1, int maxRetries, CancellationToken ct,
-        long size, Action<long>? onBytes, SourceKind? preferred = null)
+        long size, Action<long>? onBytes, SourceKind? preferred = null, long? chunkThreshold = null)
     {
         var gateKey = Path.GetFullPath(destFile);
         var gate = DestGates.GetOrAdd(gateKey, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            await DownloadOneCoreAsync(url, destFile, sha1, maxRetries, ct, size, onBytes, preferred)
-                .ConfigureAwait(false);
+            await DownloadOneCoreAsync(url, destFile, sha1, maxRetries, ct, size, onBytes, preferred,
+                chunkThreshold).ConfigureAwait(false);
         }
         finally
         {
@@ -191,15 +191,20 @@ public sealed class DownloadService
         }
     }
 
+    /// <param name="chunkThreshold">
+    /// 本次下载的分片门槛：单文件用 <see cref="ChunkedFileDownloader.EffectiveThreshold"/>（1 MiB），
+    /// 批量用 <see cref="ChunkedFileDownloader.BatchThreshold"/>（8 MiB，批量已有文件级并行）。
+    /// </param>
     private async Task DownloadOneCoreAsync(
         string url, string destFile, string? sha1, int maxRetries, CancellationToken ct,
-        long size, Action<long>? onBytes, SourceKind? preferred = null)
+        long size, Action<long>? onBytes, SourceKind? preferred = null, long? chunkThreshold = null)
     {
         if (CurseForgeCdn.IsCdnUrl(url))
         {
             try
             {
-                await DownloadFromAsync(url, destFile, sha1, maxRetries, ct, size, onBytes, preferred);
+                await DownloadFromAsync(url, destFile, sha1, maxRetries, ct, size, onBytes, preferred,
+                    chunkThreshold);
                 return;
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -210,23 +215,27 @@ public sealed class DownloadService
             {
                 var mirror = CurseForgeCdn.Mirror(url);
                 Log?.Invoke($"CurseForge CDN 下载失败（{ex.Message}）→ 改用 MCIM 文件镜像：{ShortName(url)}");
-                await DownloadFromAsync(mirror, destFile, sha1, maxRetries, ct, size, onBytes, preferred);
+                await DownloadFromAsync(mirror, destFile, sha1, maxRetries, ct, size, onBytes, preferred,
+                    chunkThreshold);
                 return;
             }
         }
-        await DownloadFromAsync(url, destFile, sha1, maxRetries, ct, size, onBytes, preferred);
+        await DownloadFromAsync(url, destFile, sha1, maxRetries, ct, size, onBytes, preferred, chunkThreshold);
     }
 
     /// <summary>
-    /// 单文件下载主路径：体积 ≥ 4 MiB 且该主机支持 Range → 多连接分片；
+    /// 单文件下载主路径：体积 ≥ 1 MiB 且该主机支持 Range → 多连接分片；
     /// 其余（小文件、不支持 Range 的源）→ 整文件下载（镜像源优先，官方兜底）。
     /// <para>2026-09-21 起分片不再只给 Mojang 域名：实测 CDN 单连接常被限到 1–3 MB/s，
     /// 而 4 条并行能拿到 3.1×，所以 Modrinth / CurseForge 这些同样支持 Range 的源也该并行。</para>
+    /// <para>2026-11-06 门槛 4 MiB → 1 MiB：主流启动器（PCL2 / HMCL）在 1 MiB 上下就开多连接，
+    /// 而 mod / 库文件大多落在 1–4 MiB 区间 —— 旧门槛让最常见的那批文件永远是单连接。</para>
     /// </summary>
     private async Task DownloadFromAsync(
         string url, string destFile, string? sha1, int maxRetries, CancellationToken ct,
-        long size, Action<long>? onBytes, SourceKind? preferred = null)
+        long size, Action<long>? onBytes, SourceKind? preferred = null, long? chunkThreshold = null)
     {
+        var threshold = chunkThreshold ?? ChunkedFileDownloader.EffectiveThreshold;
         Directory.CreateDirectory(Path.GetDirectoryName(destFile)!);
 
         var mojang = DownloadSourceRegistry.IsMojangUrl(url);
@@ -254,10 +263,10 @@ public sealed class DownloadService
 
         LauncherLog.Debug("download",
             $"决策 {Path.GetFileName(destFile)}：{size / 1024.0:F0} KB，"
-            + (size >= ChunkedFileDownloader.Threshold && range == true ? "分片竞速" : "整文件")
+            + (size >= threshold && range == true ? "分片竞速" : "整文件")
             + $"（主机 {host}，Range={range}）");
 
-        if (size >= ChunkedFileDownloader.Threshold && range == true)
+        if (size >= threshold && range == true)
         {
             try
             {
@@ -586,7 +595,7 @@ public sealed class DownloadService
                     + (size > 0 && sw.ElapsedMilliseconds > 0
                         ? $"，{size / 1024.0 / Math.Max(1, sw.ElapsedMilliseconds):F1} MB/s"
                         : ""));
-                if (size >= ChunkedFileDownloader.Threshold)
+                if (size >= ChunkedFileDownloader.EffectiveThreshold)
                     Log?.Invoke($"整文件下载 {Path.GetFileName(destFile)}（{DownloadSourceRegistry.Name(kind)}）");
                 return;
             }
@@ -874,8 +883,9 @@ public sealed class DownloadService
         IReadOnlyDictionary<string, string>? headers, CancellationToken ct = default,
         bool trackSourceHealth = true)
     {
-        var pool = _sources.RacingPoolFor(url);
+        var rawPool = _sources.RacingPoolFor(url);
         var mojang = DownloadSourceRegistry.IsMojangUrl(url);
+        var pool = mojang ? OrderMetadataPool(rawPool, _sources.IsDegraded) : rawPool;
         // 第三方接口（Fabric/Modrinth/CurseForge…）与 Mojang 镜像健康度无关，不能记进去，
         // 否则一次第三方超时会把原版下载的源排序带偏。
         var recordHealth = trackSourceHealth && mojang;
@@ -894,7 +904,7 @@ public sealed class DownloadService
                         MetadataTimeout, ct);
                     // 镜像的"姿势不对"要当源故障处理：RainYun 之类会把站点页面（HTML）当成内容返回。
                     if (kind != SourceKind.Official && LooksLikeHtml(text))
-                        throw new IOException("返回的是站点页面（HTML），不是数据");
+                        throw new InvalidDataException("返回的是站点页面（HTML），不是数据");
                     if (recordHealth) _sources.RecordSuccess(kind);
                     return text;
                 }
@@ -907,7 +917,13 @@ public sealed class DownloadService
                     last = ex is OperationCanceledException
                         ? new TimeoutException($"{MetadataTimeout.TotalSeconds:F0} 秒无响应")
                         : ex;
-                    if (recordHealth) _sources.RecordFailure(kind);
+                    if (recordHealth)
+                    {
+                        _sources.RecordFailure(kind);
+                        // 明确的「这个源对 Mojang 文件根本不可用」（TLS 握手失败 / 整站 404 / 返回站点页面）
+                        // 不必等第二次失败：直接降级，后续请求立刻排到官方之后。
+                        if (IsHardSourceFailure(last)) _sources.MarkDegraded(kind);
+                    }
 
                     if (attempt < perSourceAttempts)
                     {
@@ -966,9 +982,49 @@ public sealed class DownloadService
         return await resp.Content.ReadAsStringAsync(conn.Token);
     }
 
+    /// <summary>
+    /// 元数据请求的源顺序：**健康镜像 → 官方 → 降级镜像**。
+    /// <para>降级镜像仍留在末尾（万一本机连官方也不通，它们是最后一根稻草），但绝不排在官方前面：
+    /// 实测 FastMinecraftMirror 的 TLS 一直坏、上海交大整站 404，降级后每个元数据请求仍要先各撞一次，
+    /// 一次安装几十个 json 就是几十次白等（用户日志里这两行反复出现）。</para>
+    /// <para>只影响元数据（几 KB 的 json）；文件下载保持「镜像 → 官方」的原有顺序 —— 那里的镜像带宽有价值。</para>
+    /// </summary>
+    internal static IReadOnlyList<SourceKind> OrderMetadataPool(
+        IReadOnlyList<SourceKind> raw, Func<SourceKind, bool> isDegraded)
+    {
+        if (raw.Count <= 2) return raw;   // 单源（第三方接口 / 用户指定）不用重排
+        return raw.Where(k => k != SourceKind.Official && !isDegraded(k))
+            .Concat(raw.Where(k => k == SourceKind.Official))
+            .Concat(raw.Where(k => k != SourceKind.Official && isDegraded(k)))
+            .ToList();
+    }
+
     /// <summary>报错用：带主机与路径，比只有最后一段（json）有用得多。</summary>
     private static string DisplayUrl(string url) =>
         Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri.Host + uri.AbsolutePath : url;
+
+    /// <summary>
+    /// 是否是「这个源对本类文件根本不可用」的硬失败：TLS/证书握手失败、域名解析或连接被拒、
+    /// 整站 404/410（镜像根下没有 Minecraft 文件）、返回站点页面。
+    /// 偶发超时/5xx 不算 —— 那种源冷却一下就能恢复，提前判死会白丢一个可用源。
+    /// </summary>
+    private static bool IsHardSourceFailure(Exception? ex)
+    {
+        if (ex is null) return false;
+        if (ex is InvalidDataException) return true;   // 站点页面
+        if (ex is HttpRequestException
+            {
+                StatusCode: HttpStatusCode.NotFound or HttpStatusCode.Gone or HttpStatusCode.Forbidden,
+            })
+            return true;
+        for (var e = ex; e is not null; e = e.InnerException)
+        {
+            if (e is System.Security.Authentication.AuthenticationException
+                or System.Net.Sockets.SocketException)
+                return true;
+        }
+        return false;
+    }
 
     /// <summary>POST JSON 并返回响应文本（Starcloud ID 接口，不做源改写）</summary>
     public Task<string> PostJsonAsync(string url, string jsonBody, CancellationToken ct = default) =>
@@ -1246,7 +1302,9 @@ public sealed class DownloadService
                 // 大文件走分片：只在认 Range 的源里分摊；小文件整文件下载，任意存活源都行。
                 // 名单只剩一个源时也要钉住它：不然分片器自己的加权轮询会把份额派回慢源，
                 // 一个 1 MB/s 的镜像就能给整批拖出长尾（实测 22MB 的文件被分走一半）。
-                var poolForFile = PoolForFile(f.Size >= ChunkedFileDownloader.Threshold);
+                // 批量门槛（8 MiB）而不是单文件门槛（1 MiB）：小文件在这里靠「多文件并排」提速，
+                // 再给每个 1 MB 文件切 8 片只会把单主机 8 条连接闸门全占了（见 BatchThreshold 注释）。
+                var poolForFile = PoolForFile(f.Size >= ChunkedFileDownloader.BatchThreshold);
                 var preferred = poolForFile.Count > 0 && DownloadSourceRegistry.IsMojangUrl(f.Url)
                     ? poolForFile[(int)((uint)Interlocked.Increment(ref assignCursor) %
                                         (uint)poolForFile.Count)]
@@ -1258,7 +1316,7 @@ public sealed class DownloadService
                         Interlocked.Add(ref doneBytes, n);
                         Interlocked.Add(ref reported, n);
                         Report();
-                    }, preferred);
+                    }, preferred, ChunkedFileDownloader.BatchThreshold);
                 // sha512 二次校验：整合包索引给的 sha512（新版 Modrinth 常见），
                 // 下载层只认 sha1，这里按落盘后的文件补一道校验，
                 // 校验不过就把文件删掉（宁可不装，也别装个坏的）。

@@ -970,6 +970,7 @@ public sealed partial class MainWindow : Window
     {
         public Border Root = null!;               // 任务卡容器
         public Microsoft.UI.Xaml.Shapes.Ellipse Dot = null!;
+        public Button CancelBtn = null!;          // 取消按钮（CanCancel 任务才有）
         public TextBlock Value = null!;           // 右对齐的关键数字：百分比 / 速度 / 阶段
         public Border Track = null!;            // 主进度条底槽（圆角）
         public Microsoft.UI.Xaml.Shapes.Rectangle Fill = null!;
@@ -1010,16 +1011,39 @@ public sealed partial class MainWindow : Window
             VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis,
             HorizontalAlignment = HorizontalAlignment.Right, MaxWidth = 190,
         };
+        // 取消按钮：CanCancel 任务（安装/下载链路把 Cts 接进了执行链）才显示。
+        // 放在标题行最右，点一下 → TaskCenterService.Cancel → Cts 贯穿的下载流/安装器进程退出。
+        var cancelBtn = new Button
+        {
+            Padding = new Thickness(6, 2, 6, 2), MinWidth = 0, MinHeight = 0,
+            VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0),
+            Content = new FontIcon
+            {
+                FontFamily = (Microsoft.UI.Xaml.Media.FontFamily?)Application.Current.Resources["ScIconFont"],
+                Glyph = "", FontSize = 11,
+                Foreground = ThemedBrush("TextFillColorSecondaryBrush"),
+            },
+            Visibility = Visibility.Collapsed,
+        };
+        ToolTipService.SetToolTip(cancelBtn, Loc.T("取消任务"));
+        cancelBtn.Click += (sender, _) =>
+        {
+            if (sender is Button { Tag: AppTask t }) TaskCenterService.Instance.Cancel(t);
+        };
+
         var head = new Grid();
         head.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Auto) });
         head.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         head.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Auto) });
+        head.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Auto) });
         Grid.SetColumn(dot, 0);
         Grid.SetColumn(title, 1);
         Grid.SetColumn(value, 2);
+        Grid.SetColumn(cancelBtn, 3);
         head.Children.Add(dot);
         head.Children.Add(title);
         head.Children.Add(value);
+        head.Children.Add(cancelBtn);
 
         var root = new Border
         {
@@ -1029,7 +1053,7 @@ public sealed partial class MainWindow : Window
         var body = new StackPanel { Spacing = 7 };
         body.Children.Add(head);
 
-        var refs = new TaskRowRefs { Root = root, Dot = dot, Value = value };
+        var refs = new TaskRowRefs { Root = root, Dot = dot, Value = value, CancelBtn = cancelBtn };
 
         refs.FillCol = new ColumnDefinition { Width = new GridLength(0, GridUnitType.Star) };
         refs.RestCol = new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) };
@@ -1091,6 +1115,9 @@ public sealed partial class MainWindow : Window
     private void UpdateTaskRow(TaskRowRefs r, AppTask t)
     {
         r.Dot.Fill = ThemedBrush("AccentFillColorDefaultBrush");
+        // 取消按钮：仅 CanCancel 且还在跑的任务可见；Tag 带上当前任务（行复用安全）
+        r.CancelBtn.Tag = t;
+        r.CancelBtn.Visibility = t.CanCancel ? Visibility.Visible : Visibility.Collapsed;
 
         // 无障碍：整卡播报任务名，帮助文本给出当前进度 / 阶段
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(r.Root, t.Title);
@@ -1481,18 +1508,19 @@ public sealed partial class MainWindow : Window
             var (ok, codeOrMessage) = await AppServices.Instance.Cloud.SubmitDiagnosticsAsync(diagnostics);
             if (ok)
             {
-                ShowDiagnosticCodeDialog(codeOrMessage);
+                ShowFeedbackDialog(
+                    "诊断信息已上传",
+                    "点击「打开反馈表单」填写问题，开发者可凭诊断码查询诊断详情。",
+                    codeOrMessage);
                 return;
             }
 
-            // 失败：退回复制
+            // 失败：退回复制诊断文本，但仍然让用户能直接打开反馈表单
             CopyTextToClipboard(diagnostics);
-            NovaToastTip.Subtitle = $"诊断上传失败，已复制到剪贴板（{codeOrMessage}）";
-            NovaToastTip.IsOpen = false;
-            NovaToastTip.IsOpen = true;
-            _toastResetTimer.Stop();
-            _toastResetTimer.Interval = TimeSpan.FromSeconds(6);
-            _toastResetTimer.Start();
+            ShowFeedbackDialog(
+                "诊断上传失败",
+                $"上传失败（{codeOrMessage}）。诊断信息已复制到剪贴板，打开反馈表单后粘贴提交即可。",
+                null);
         }
         catch (Exception ex)
         {
@@ -1504,59 +1532,111 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    /// <summary>诊断码弹窗：大号可选中 + 一键复制，用户把码填进飞书问卷。</summary>
-    private void ShowDiagnosticCodeDialog(string code)
+    /// <summary>
+    /// 反馈弹窗：诊断码（可能为空）+「打开反馈表单」主按钮。
+    /// <para>表单地址走云控（<c>feedback_url</c>），换问卷不必发版；点击时把诊断码复制到
+    /// 剪贴板，用户只需在表单里粘贴。</para>
+    /// </summary>
+    private void ShowFeedbackDialog(string title, string message, string? code)
     {
-        var codeText = new TextBlock
+        var panel = new StackPanel { Spacing = 14 };
+        panel.Children.Add(new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap });
+
+        if (!string.IsNullOrWhiteSpace(code))
         {
-            Text = code,
-            FontSize = 26,
-            FontWeight = Microsoft.UI.Text.FontWeights.Bold,
-            FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Consolas"),
-            IsTextSelectionEnabled = true,
-            HorizontalAlignment = HorizontalAlignment.Center,
-        };
-        var copyBtn = new Button
+            var codeText = new TextBlock
+            {
+                Text = code,
+                FontSize = 26,
+                FontWeight = Microsoft.UI.Text.FontWeights.Bold,
+                FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Consolas"),
+                IsTextSelectionEnabled = true,
+                HorizontalAlignment = HorizontalAlignment.Center,
+            };
+            var copyBtn = new Button
+            {
+                Content = "复制诊断码",
+                HorizontalAlignment = HorizontalAlignment.Center,
+            };
+            copyBtn.Click += (_, _) =>
+            {
+                CopyTextToClipboard(code);
+                copyBtn.Content = "已复制 ✓";
+            };
+            panel.Children.Add(codeText);
+            panel.Children.Add(copyBtn);
+        }
+
+        panel.Children.Add(new TextBlock
         {
-            Content = "复制诊断码",
-            HorizontalAlignment = HorizontalAlignment.Center,
-        };
-        copyBtn.Click += (_, _) =>
-        {
-            var data = new Windows.ApplicationModel.DataTransfer.DataPackage();
-            data.SetText(code);
-            Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(data);
-            copyBtn.Content = "已复制 ✓";
-        };
+            Text = "点击「打开反馈表单」会打开浏览器，诊断码会自动复制到剪贴板；"
+                 + "诊断包含启动器版本、系统信息与最近日志，服务器保留 30 天。",
+            FontSize = 12,
+            Opacity = 0.65,
+            TextWrapping = TextWrapping.Wrap,
+        });
 
         var dlg = new Views.Dialogs.ThemedDialog
         {
-            Title = "诊断信息已上传",
-            Content = new StackPanel
-            {
-                Spacing = 14,
-                Children =
-                {
-                    new TextBlock
-                    {
-                        Text = "请把下面的诊断码填入飞书问卷，开发者凭码查询诊断详情：",
-                        TextWrapping = TextWrapping.Wrap,
-                    },
-                    codeText,
-                    copyBtn,
-                    new TextBlock
-                    {
-                        Text = "诊断包含启动器版本、系统信息与最近日志，服务器保留 30 天。诊断码已自动记入反馈。",
-                        FontSize = 12,
-                        Opacity = 0.65,
-                        TextWrapping = TextWrapping.Wrap,
-                    },
-                },
-            },
-            PrimaryButtonText = "关闭",
+            Title = title,
+            Content = panel,
+            PrimaryButtonText = "打开反馈表单",
+            CloseButtonText = "关闭",
+            DefaultButton = ContentDialogButton.Primary,
             XamlRoot = (Content as FrameworkElement)!.XamlRoot,
         };
+        dlg.PrimaryButtonClick += (_, _) => OpenFeedbackForm(code);
         _ = dlg.ShowAsync();
+    }
+
+    /// <summary>打开云控下发的反馈表单；地址非法时回落内置表单，绝不打开任意链接。</summary>
+    private void OpenFeedbackForm(string? code)
+    {
+        var url = AppServices.Instance.Cloud.FeedbackUrl;
+        if (!FeedbackLink.IsValid(url)) url = FeedbackLink.Default;
+        if (!string.IsNullOrWhiteSpace(code)) CopyTextToClipboard(code);
+
+        // 解包（无 MSIX 包身份）的 WinUI 进程里 Windows.System.Launcher.LaunchUriAsync
+        // 可能静默返回 false —— 这里先走 ShellExecute（最可靠），失败再退到 WinRT API。
+        try
+        {
+            System.Diagnostics.Process.Start(
+                new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true });
+            LauncherLog.Write("diagnostics", $"打开反馈表单（ShellExecute）：{url}");
+            return;
+        }
+        catch (Exception ex)
+        {
+            LauncherLog.Write("diagnostics", $"ShellExecute 打开反馈表单失败：{ex.Message}");
+        }
+
+        _ = LaunchFeedbackViaWinRtAsync(url);
+    }
+
+    private async Task LaunchFeedbackViaWinRtAsync(string url)
+    {
+        try
+        {
+            if (await Windows.System.Launcher.LaunchUriAsync(new Uri(url)))
+            {
+                LauncherLog.Write("diagnostics", $"打开反馈表单（Launcher）：{url}");
+                return;
+            }
+            LauncherLog.Write("diagnostics", $"Launcher 未接管链接：{url}");
+        }
+        catch (Exception ex)
+        {
+            LauncherLog.Write("diagnostics", $"Launcher 打开反馈表单异常：{ex.Message}");
+        }
+
+        // 两条路都失败：至少把链接交到用户手里
+        CopyTextToClipboard(url);
+        NovaToastTip.Subtitle = "无法自动打开浏览器，反馈链接已复制到剪贴板";
+        NovaToastTip.IsOpen = false;
+        NovaToastTip.IsOpen = true;
+        _toastResetTimer.Stop();
+        _toastResetTimer.Interval = TimeSpan.FromSeconds(8);
+        _toastResetTimer.Start();
     }
 
     private void CopyTextToClipboard(string text)

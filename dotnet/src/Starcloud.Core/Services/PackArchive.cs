@@ -122,7 +122,12 @@ public static class PackZip
     {
         if (prefixes.Count == 0) return 0;
         Directory.CreateDirectory(destDir);
+        // 解压是最花时间的一步（几百 MB 能跑几十秒）：数量 / 字节 / 耗时 / 目的地全要落日志，
+        // 否则用户说「导入慢」时无法回答时间去了哪（2026-11-06 排障教训）。
+        var sw = System.Diagnostics.Stopwatch.StartNew();
         var count = 0;
+        long bytes = 0;
+        var skipped = 0;
         using var zip = Open(archivePath);
         foreach (var entry in zip.Entries)
         {
@@ -145,13 +150,27 @@ public static class PackZip
             var dest = PackPathGuard.Resolve(destDir, relative);
             if (dest is null)
             {
+                skipped++;
                 LauncherLog.Write("pack", $"跳过非法压缩包路径：{entry.FullName}");
                 continue;
             }
             Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
             entry.ExtractToFile(dest, overwrite: true);
             count++;
+            bytes += Math.Max(entry.Length, 0);
+            // 逐条目走 Trace（调试强度才记录）；大文件（≥64 MiB）升到 Debug，
+            // 这类条目自己就能占掉一半耗时，不用开最强档也能看见
+            LauncherLog.Trace("pack", $"解压 #{count}：{relative}（{entry.Length} B）");
+            if (entry.Length >= 64 * 1024 * 1024)
+                LauncherLog.Debug("pack",
+                    $"解压大文件：{relative}（{entry.Length / 1048576.0:F0} MB）");
         }
+        sw.Stop();
+        LauncherLog.Write("pack",
+            $"解压完成：[{string.Join(", ", prefixes)}] → {destDir}，{count} 个文件 {bytes / 1048576.0:F1} MB，"
+            + $"{sw.Elapsed.TotalSeconds:F1}s"
+            + (skipped > 0 ? $"，跳过非法路径 {skipped} 个" : "")
+            + $"（{bytes / 1048576.0 / Math.Max(0.001, sw.Elapsed.TotalSeconds):F0} MB/s）");
         return count;
     }
 
@@ -342,6 +361,7 @@ public static class ModPackDetector
     {
         // 每种格式只保留深度最浅的候选目录（外层被多套一层时取最外层）
         var best = new Dictionary<ModPackFormat, (string Root, int Depth)>();
+        var candidateCount = 0;
         foreach (var entry in zip.Entries)
         {
             var name = entry.FullName.Replace('\\', '/');
@@ -368,7 +388,18 @@ public static class ModPackDetector
                 "modpack.jar" when dir is "bin" || dir.EndsWith("/bin") => ModPackFormat.Technic,
                 _ => null,
             };
-            if (format is null) continue;
+            if (format is null)
+            {
+                // 名字像清单但内容嗅探不过的：Trace 记下（「为什么我的包识别不了」的第一线索）
+                if (leaf.ToLowerInvariant() is "manifest.json" or "pack.toml"
+                    or "instance.json" or "modpack.json")
+                    LauncherLog.Trace("detect",
+                        $"清单候选不匹配：{name}（内容不像任何已知格式，跳过）");
+                continue;
+            }
+            candidateCount++;
+            LauncherLog.Trace("detect",
+                $"清单候选：{name} → {format}（深度 {depth}）");
 
             // Technic 的内容根剥掉 bin 这一层（mods / config 等在 bin 的上一级）
             if (format == ModPackFormat.Technic)
@@ -381,6 +412,8 @@ public static class ModPackDetector
             if (!best.TryGetValue(format.Value, out var cur) || depth < cur.Depth)
                 best[format.Value] = (dir, depth);
         }
+        if (candidateCount == 0)
+            LauncherLog.Debug("detect", "包内没有任何已知格式清单，尝试按裸内容包处理");
 
         ModPackFormat[] priority =
         [
@@ -690,7 +723,16 @@ public static class ModPackArchive
     {
         var ext = Path.GetExtension(archivePath).ToLowerInvariant();
         if (ext is not (".7z" or ".rar" or ".tar" or ".tgz" or ".gz"))
+        {
+            LauncherLog.Debug("pack", $"容器归一化：{Path.GetFileName(archivePath)} 已是 zip，无需转换");
             return (archivePath, "");
+        }
+
+        // 7z/rar/tar.gz 的导入要「解开 → 重新压成 zip」两遍 IO，几百 MB 的包能跑几十秒：
+        // 耗时、体积、临时目录都记下来，事后才知道时间花在哪。
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var sizeMb = new FileInfo(archivePath).Length / 1048576.0;
+        LauncherLog.Write("pack", $"容器归一化开始：{Path.GetFileName(archivePath)}（{sizeMb:F1} MB，{ext}）→ 解开重压为 zip");
 
         var work = Path.Combine(Path.GetTempPath(), "starcloud-pack",
             "norm-" + Guid.NewGuid().ToString("N"));
@@ -700,8 +742,16 @@ public static class ModPackArchive
 
         await Task.Run(() => ExtractAny(archivePath, dir));
 
+        var entries = Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories).Count();
+        LauncherLog.Debug("pack",
+            $"容器解包完成：{entries} 个文件，{sw.Elapsed.TotalSeconds:F1}s，工作目录 {work}");
+
         var zipPath = Path.Combine(work, "pack.zip");
         ZipFile.CreateFromDirectory(dir, zipPath, CompressionLevel.Optimal, false);
+        sw.Stop();
+        LauncherLog.Write("pack",
+            $"容器归一化完成：pack.zip {new FileInfo(zipPath).Length / 1048576.0:F1} MB，"
+            + $"共 {sw.Elapsed.TotalSeconds:F1}s（临时目录 {work}）");
         return (zipPath, work);
     }
 
@@ -821,14 +871,25 @@ public static class ModPackArchive
     {
         // 外层只是壳、真包在里面的嵌套归档：先抽出内层（安装器读的是外层，找不到清单）
         if (!string.IsNullOrEmpty(probe.NestedEntry))
+        {
+            LauncherLog.Write("pack",
+                $"嵌套归档：抽出内层 {probe.NestedEntry} 再拍平（外层 {Path.GetFileName(archivePath)}）");
             archivePath = ExtractNestedEntry(archivePath, probe.NestedEntry);
+        }
 
         if (string.IsNullOrEmpty(probe.EntryRoot)) return archivePath;
 
+        // 拍平 = 把 <root>/ 前缀下的条目重压成一个根级 zip：几百 MB 的包这里是第二次全量 IO，
+        // 耗时/条目数/产物路径必须留痕（「导入慢」三段：归一化 / 拍平 / 解压）。
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        LauncherLog.Write("pack",
+            $"拍平根目录开始：[{probe.EntryRoot}] → 根级包（源 {Path.GetFileName(archivePath)}）");
         var dir = Path.Combine(Path.GetTempPath(), "starcloud-pack");
         Directory.CreateDirectory(dir);
         var target = Path.Combine(dir, $"{Guid.NewGuid():N}.zip");
         var prefix = probe.EntryRoot + "/";
+        var entries = 0;
+        long entryBytes = 0;
 
         using (var src = PackZip.Open(archivePath))
         using (var file = File.Create(target))
@@ -844,8 +905,15 @@ public static class ModPackArchive
                 using var from = entry.Open();
                 using var to = copy.Open();
                 from.CopyTo(to);
+                entries++;
+                entryBytes += Math.Max(entry.Length, 0);
+                LauncherLog.Trace("pack", $"拍平 {entries}：{rel}（{entry.Length} B）");
             }
         }
+        sw.Stop();
+        LauncherLog.Write("pack",
+            $"拍平完成：{entries} 个条目 {entryBytes / 1048576.0:F1} MB，{sw.Elapsed.TotalSeconds:F1}s"
+            + $" → {target}");
         return target;
     }
 }

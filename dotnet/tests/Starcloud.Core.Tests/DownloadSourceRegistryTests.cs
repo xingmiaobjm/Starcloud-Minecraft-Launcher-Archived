@@ -148,8 +148,7 @@ public class DownloadSourceRegistryTests
 
         // Starcloud（S3）是兜底源，默认不参赛 —— 见 DownloadSourcePriorityTests.兜底源默认不参与竞速
         Assert.Equal(
-            [SourceKind.Fastmirror, SourceKind.Sjtu,
-             SourceKind.Bmclapi, SourceKind.Official],
+            [SourceKind.Fastmirror, SourceKind.Bmclapi, SourceKind.Official],
             pool);
     }
 
@@ -159,8 +158,8 @@ public class DownloadSourceRegistryTests
         var pool = Registry(customMirror: "https://mirror.example.com").RacingPool();
 
         Assert.Equal(
-            [SourceKind.Fastmirror, SourceKind.Sjtu,
-             SourceKind.Custom, SourceKind.Bmclapi, SourceKind.Official],
+            [SourceKind.Fastmirror, SourceKind.Custom,
+             SourceKind.Bmclapi, SourceKind.Official],
             pool);
     }
 
@@ -173,8 +172,7 @@ public class DownloadSourceRegistryTests
         for (var i = 0; i < DegradeAfterFailures; i++) reg.RecordFailure(SourceKind.Fastmirror);
 
         Assert.Equal(
-            [SourceKind.Sjtu, SourceKind.Bmclapi,
-             SourceKind.Fastmirror, SourceKind.Official],
+            [SourceKind.Bmclapi, SourceKind.Fastmirror, SourceKind.Official],
             reg.RacingPool());
     }
 

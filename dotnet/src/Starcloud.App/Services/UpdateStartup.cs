@@ -1,4 +1,4 @@
-﻿// 启动延迟后台检查更新：不打扰首屏，游戏运行时避让，发现新版经 DispatcherQueue 弹窗
+﻿﻿// 启动延迟后台检查更新：不打扰首屏，游戏运行时避让，发现新版经 DispatcherQueue 弹窗
 
 using Microsoft.UI.Xaml;
 using Starcloud.App.Views;
@@ -48,7 +48,17 @@ internal static class UpdateStartup
             }
 
             App.MainWindow?.DispatcherQueue?.TryEnqueue(() =>
-                UpdateDialog.Show((App.MainWindow!.Content as FrameworkElement)!.XamlRoot, m));
+            {
+                // 弹窗自身出错只记日志：不能让「发现新版本」变成启动崩溃
+                try
+                {
+                    UpdateDialog.Show((App.MainWindow!.Content as FrameworkElement)!.XamlRoot, m);
+                }
+                catch (Exception ex)
+                {
+                    LauncherLog.Error("update", "更新弹窗展示失败", ex);
+                }
+            });
         }
         catch (Exception ex)
         {

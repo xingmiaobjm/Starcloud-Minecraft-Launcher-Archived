@@ -755,7 +755,7 @@ public sealed partial class DownloadPage : Page
 
     private async void StartDownload_Click(object s, RoutedEventArgs e)
     {
-        if (_detailId is not { } id || _busy) return;
+        if (_detailId is not { } id) return;
         var url = _versions.FirstOrDefault(v => v.Id == id)?.Url;
         if (url is null)
         {
@@ -783,10 +783,61 @@ public sealed partial class DownloadPage : Page
             id = name;
         }
 
-        await RunInstallAsync(async progress =>
+        // 安装全程（原版下载 → 加载器安装）= 调度中心的一个任务：
+        // 进度条不再摆在抽屉里，进度/结果/取消都在调度中心。
+        var installTask = TaskCenterService.Instance.Begin(Loc.T("安装 ") + id);
+        installTask.CanCancel = true;
+        TaskCenterService.Instance.Update(installTask, detail: Loc.T("准备中…"));
+        var ct = installTask.Cts.Token;
+        var progress = new Progress<BatchProgress>(p => TaskCenterService.Instance.Update(
+            installTask,
+            progress: p.TotalFiles > 0 || p.TotalBytes > 0
+                ? Math.Clamp(p.Percentage / 100.0, 0, 1)
+                : null,
+            detail: p.Stage));
+
+        OkBar.Message = Loc.T("安装已加入调度中心，进度与结果可在调度中心查看");
+        OkBar.IsOpen = true;
+        _okTimer.Stop();
+        _okTimer.Start();
+        LauncherLog.Write("install", $"安装已转后台（调度中心任务）：{id}");
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await InstallVersionWithLoadersAsync(id, url, mcVersion, fabric, forge, neo, quilt, progress, ct);
+                TaskCenterService.Instance.Complete(installTask, Loc.T("已创建版本 {0}", id));
+            }
+            catch (OperationCanceledException) when (installTask.State != AppTaskState.Running)
+            {
+                LauncherLog.Write("install", $"安装已取消：{id}");
+            }
+            catch (Exception ex)
+            {
+                LauncherLog.Error("install", $"安装 {id} 失败", ex);
+                if (installTask.State == AppTaskState.Running)
+                    TaskCenterService.Instance.Fail(installTask, ex.Message);
+            }
+            finally
+            {
+                _dq.TryEnqueue(() =>
+                {
+                    ApplyVersionFilter(animate: false);   // 安装状态刷新不重播列表动画
+                    RefreshDetailState();
+                });
+            }
+        });
+    }
+
+    /// <summary>版本 + 加载器一体安装（后台执行体）：原版 → Java 要求解析 → 各加载器连续推进。</summary>
+    private async Task InstallVersionWithLoadersAsync(
+        string id, string url, string mcVersion,
+        string? fabric, string? forge, string? neo, string? quilt,
+        IProgress<BatchProgress> progress, CancellationToken ct)
+    {
         {
             progress.Report(new BatchProgress(Loc.T("下载原版 {0}", id), 0, 0, 0, 0, 0, null));
-            await _s.Installer.InstallVanillaAsync(id, url, _s.Settings, progress);
+            await _s.Installer.InstallVanillaAsync(id, url, _s.Settings, progress, ct);
 
             // 加载器所需的 Java 大版本来自版本 JSON（Forge/NeoForge 官方安装器需要）
             var javaMajor = 8;
@@ -802,7 +853,7 @@ public sealed partial class DownloadPage : Page
                 progress.Report(new BatchProgress(Loc.T("安装 Fabric {0}", fabric), 0, 0, 0, 0, 0, null));
                 // mcVersion 查接口，targetId 决定落到哪个实例目录（副本名在这里生效）
                 await _s.Installer.InstallFabricAsync(mcVersion, fabric, _s.Settings, progress,
-                    targetId: id);
+                    ct, targetId: id);
 
                 // 选 Fabric 后自动同装 Fabric API（Modrinth P7dR8mSH），失败不阻塞主安装
                 try
@@ -812,81 +863,65 @@ public sealed partial class DownloadPage : Page
                     if (apiVersions.FirstOrDefault()?.PrimaryFile is { } api)
                     {
                         var apiDest = Path.Combine(_s.Settings.DotMinecraft, "mods", api.Filename);
-                        await _s.Download.DownloadFileAsync(api.Url, apiDest, api.Sha1,
-                            ct: CancellationToken.None);
+                        await _s.Download.DownloadFileAsync(api.Url, apiDest, api.Sha1, ct: ct);
                     }
                 }
                 catch { /* Fabric API 获取失败不影响 Fabric 本体安装 */ }
             }
             if (forge is not null)
             {
-                await _s.Forge.InstallViaInstallerAsync(
+                var installed = await _s.Forge.InstallViaInstallerAsync(
                     ForgeInstallerService.ForgeInstallerUrl(mcVersion, forge), mcVersion, javaMajor,
-                    _s.Settings, progress);
+                    _s.Settings, progress, ct);
+                AttachLoaderToInstance(mcVersion, forge, installed, id);
             }
             if (neo is not null)
             {
-                await _s.Forge.InstallViaInstallerAsync(
+                var installed = await _s.Forge.InstallViaInstallerAsync(
                     ForgeInstallerService.NeoForgeInstallerUrl(mcVersion, neo), mcVersion, javaMajor,
-                    _s.Settings, progress);
+                    _s.Settings, progress, ct);
+                AttachLoaderToInstance(mcVersion, neo, installed, id);
             }
             if (quilt is not null)
             {
                 progress.Report(new BatchProgress(Loc.T("安装 Quilt {0}", quilt), 0, 0, 0, 0, 0, null));
                 await _s.Installer.InstallQuiltAsync(mcVersion, quilt, _s.Settings, progress,
-                    targetId: id);
+                    ct, targetId: id);
             }
-        });
+        }
+    }
+
+    /// <summary>
+    /// 把用户起的实例挂到刚装好的 Forge/NeoForge 上。
+    /// <para>Fabric/Quilt 走 targetId 直接合并进实例；Forge 官方安装器不支持自定义目录，
+    /// 只会装出独立的 <c>versions/&lt;mc&gt;-forge-&lt;build&gt;</c> —— 不挂链的话实例还是
+    /// 纯原版，版本详情页就报「Mod 在当前版本不可用」（实测：装了 Forge 的实例看不到 mod 页）。</para>
+    /// </summary>
+    private void AttachLoaderToInstance(string mcVersion, string build, string? installed, string instanceId)
+    {
+        try
+        {
+            // 返回的 id 推断不出时退回按依赖拼的名字；目录不存在就不挂（装失败不该动实例）
+            var loaderId = installed;
+            if (string.IsNullOrEmpty(loaderId) || !_s.Installer.IsInstalled(_s.Settings.DotMinecraft, loaderId))
+                loaderId = $"{mcVersion}-forge-{build}";
+            if (!_s.Installer.IsInstalled(_s.Settings.DotMinecraft, loaderId)) return;
+
+            InstanceLayout.AttachInheritedVersion(_s.Settings.DotMinecraft, instanceId, loaderId);
+            // 加载器版本自己不再单独占一个列表位（和整合包联动安装同口径）
+            VersionVisibility.MarkDependency(_s.Settings.DotMinecraft, loaderId);
+            LauncherLog.Write("forge", $"实例 {instanceId} 已挂接 {loaderId}");
+        }
+        catch (Exception ex)
+        {
+            LauncherLog.Write("forge", $"挂接实例失败（{instanceId}）：{ex.Message}");
+        }
     }
 
     // ════════════ 安装执行（原版与社区共用） ════════════
 
-    private async Task RunInstallAsync(Func<IProgress<BatchProgress>, Task> install)
-    {
-        _busy = true;
-        StartBtn.IsEnabled = false;
-        InstallProgress.IsIndeterminate = true;
-        InstallProgress.Visibility = Visibility.Visible;
-        ProgressText.Visibility = Visibility.Visible;
-        ErrorBar.IsOpen = false;
-        OkBar.IsOpen = false;
-        var progress = new Progress<BatchProgress>(p => _dq.TryEnqueue(() =>
-        {
-            if (p.TotalFiles > 0 || p.TotalBytes > 0)
-            {
-                InstallProgress.IsIndeterminate = false;
-                InstallProgress.Value = p.Percentage;
-                ProgressText.Text = Loc.T("{0} {1}% · {2}/{3} 文件 · {4:F0} KB/s",
-                    p.Stage, p.Percentage, p.DoneFiles, p.TotalFiles, p.SpeedBytesPerSec / 1024);
-            }
-            else
-            {
-                ProgressText.Text = p.Stage;
-            }
-        }));
-        try
-        {
-            await install(progress);
-            OkBar.Message = Loc.T("安装完成");
-            OkBar.IsOpen = true;
-            _okTimer.Stop();
-            _okTimer.Start();
-        }
-        catch (Exception ex)
-        {
-            ErrorBar.Message = ex.Message;
-            ErrorBar.IsOpen = true;
-        }
-        finally
-        {
-            _busy = false;
-            StartBtn.IsEnabled = true;
-            InstallProgress.Visibility = Visibility.Collapsed;
-            ProgressText.Visibility = Visibility.Collapsed;
-            ApplyVersionFilter(animate: false);   // 安装状态刷新不重播列表动画
-            RefreshDetailState();
-        }
-    }
+    // 旧 RunInstallAsync（抽屉内进度条 + await）已删：安装改为后台任务，
+    // 进度 / 结果 / 取消全部在调度中心（InstallVersionWithLoadersAsync）。
 
     // ════════════ 社区资源 ════════════
 
@@ -1354,7 +1389,7 @@ public sealed partial class DownloadPage : Page
 
     private void SetBusy(bool busy)
     {
-        InstallProgress.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
+        SearchProgress.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
         SearchBtn.IsEnabled = !busy;
     }
 

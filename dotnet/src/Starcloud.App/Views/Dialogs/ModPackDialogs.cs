@@ -223,8 +223,14 @@ public static class ModPackDialogs
     /// true = 直接安装（下载页「安装整合包」用）：跳过确认框，装完只给结果提示。
     /// </param>
     public static async Task ImportAsync(XamlRoot root, AppServices s, string packPath,
-        bool autoInstall = false)
+        bool autoInstall = false, string? tempSource = null)
     {
+        // 全程计时：导入失败/慢的投诉都要能对上「时间花在哪个阶段」（归一化/识别/解包/联动）
+        var totalSw = System.Diagnostics.Stopwatch.StartNew();
+        var source = autoInstall ? "直接安装" : "手动导入";
+        LauncherLog.Write("import",
+            $"开始导入（{source}）：{packPath}（{new FileInfo(packPath).Length / 1048576.0:F1} MB）");
+
         // 识别 / 拍平 / 预览都要开 zip、遍历条目、读清单，大包会跑好几秒 ——
         // 全放后台，界面不卡（这段原来是同步的，用户看到的是「点了没反应」）。
         // 7z / tar.gz 先归一化成 zip：识别与安装全链路都建立在 ZipArchive 上
@@ -232,16 +238,20 @@ public static class ModPackDialogs
         try
         {
             // 扩展名不认识时按魔数补一个（无扩展名 / 改了名的包）：容器归一化按扩展名分发
+            var sw = System.Diagnostics.Stopwatch.StartNew();
             packPath = ModPackDetector.ResolveArchivePath(packPath) ?? packPath;
             (packPath, normalizedWork) = await ModPackArchive.NormalizeAsync(packPath);
-            LauncherLog.Debug("import", $"归一化完成：{Path.GetFileName(packPath)}（工作目录 {normalizedWork ?? "无"}）");
+            sw.Stop();
+            LauncherLog.Debug("import",
+                $"归一化完成：{Path.GetFileName(packPath)}（工作目录 {normalizedWork ?? "无"}），{sw.Elapsed.TotalSeconds:F1}s");
         }
         catch (Exception ex)
         {
             // 下载中断的包（不完整的 zip/7z）与真损坏的包都会落到这里：
             // 原文是框架的英文异常（"End of Central Directory record could not be found"），
             // 对用户没有意义 —— 统一给「文件可能不完整，重新下载」。
-            LauncherLog.Write("import", $"导入失败（归一化）：{Path.GetFileName(packPath)} -> {ex.GetType().Name}: {ex.Message}");
+            LauncherLog.Error("import",
+                $"导入失败（归一化，已进行 {totalSw.Elapsed.TotalSeconds:F1}s）：{Path.GetFileName(packPath)}", ex);
             await InfoAsync(root, Loc.T("无法导入整合包"),
                 Loc.T("这个文件读不出来，可能下载不完整或已损坏。请重新下载后再试。原始错误：{0}", ex.Message));
             return;
@@ -254,10 +264,12 @@ public static class ModPackDialogs
         {
             (probe, effective, preview) = await Task.Run<(ModPackProbe?, string, PackPreview?)>(() =>
             {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
                 var p = ModPackDetector.Detect(packPath);
+                sw.Stop();
                 LauncherLog.Debug("import", p is null
-                    ? $"识别失败：{Path.GetFileName(packPath)}"
-                    : $"识别为 {p.Format}，根={p.Root ?? "(包根)"}");
+                    ? $"识别失败：{Path.GetFileName(packPath)}（{sw.ElapsedMilliseconds} ms，布局见下行）— {ModPackDetector.DescribeLayout(packPath)}"
+                    : $"识别为 {p.Format}，根={p.Root ?? "(包根)"}，{sw.ElapsedMilliseconds} ms");
                 if (p is null) return (null, packPath, null);
                 // 外层多套了一层目录的包先重打成根级包（裸内容包不重打：它按内容根直接铺）
                 var eff = IsLooseContent(p.Format) ? packPath : ModPackArchive.FlattenIfNested(packPath, p);
@@ -273,7 +285,8 @@ public static class ModPackDialogs
         }
         catch (Exception ex)
         {
-            LauncherLog.Write("import", $"导入失败（识别）：{Path.GetFileName(packPath)} -> {ex.GetType().Name}: {ex.Message}");
+            LauncherLog.Error("import",
+                $"导入失败（识别，已进行 {totalSw.Elapsed.TotalSeconds:F1}s）：{Path.GetFileName(packPath)}", ex);
             await InfoAsync(root, Loc.T("无法导入整合包"),
                 Loc.T("这个文件读不出来，可能下载不完整或已损坏。请重新下载后再试。原始错误：{0}", ex.Message));
             return;
@@ -298,22 +311,19 @@ public static class ModPackDialogs
             return;
         }
 
-        try
-        {
-            await RunImportAsync(root, s, effective, preview, autoInstall);
-        }
-        finally
-        {
-            if (!ReferenceEquals(effective, packPath))
-            {
-                try { File.Delete(effective); } catch { /* 临时包清理失败可忽略 */ }
-            }
-            // 7z / tar.gz 归一化的临时工作目录（解包目录 + 重压的 zip）一起删
-            if (normalizedWork is not null)
-            {
-                try { Directory.Delete(normalizedWork, recursive: true); } catch { }
-            }
-        }
+        // 预览摘要一行记全：名字/版本/依赖/文件数/体积 —— 排障时最常要的就是这几个字段
+        LauncherLog.Write("import",
+            $"包信息：{preview.Name}（{preview.Format}）mc={preview.GameVersion}"
+            + $"，依赖 [{string.Join("，", preview.Dependencies.Select(kv => $"{kv.Key}={kv.Value}"))}]"
+            + $"，{preview.FileCount} 个文件 {preview.TotalBytes / 1048576.0:F1} MB"
+            + (preview.VersionSource.Length > 0 ? $"，版本来源 {preview.VersionSource}" : ""));
+
+        // 临时文件（拍平副本 / 归一化工作目录 / 链接下载的临时包）的清理职责移交给
+        // 后台安装任务：安装期间它们一直被读，这里绝不能删（fire-and-forget 后本方法立即返回）。
+        // tempSource 只在「包本身是启动器下载的临时文件」时才传（如从链接导入）；
+        // 用户自己的文件（拖拽 / 手选）绝不删。
+        await RunImportAsync(root, s, packPath, effective, normalizedWork, preview,
+            autoInstall, tempSource);
     }
 
     /// <summary>按格式读取预览信息（CurseForge 的加载器 id 需转成统一依赖键）</summary>
@@ -390,6 +400,38 @@ public static class ModPackDialogs
                 return new PackPreview(probe.Format, info.Name, info.GameVersion, info.Dependencies,
                     info.DownloadFileCount + info.OverrideFileCount, info.TotalBytes);
             }
+        }
+    }
+
+    /// <summary>
+    /// 写隔离实例的版本骨架（<c>versions/&lt;id&gt;/&lt;id&gt;.json</c>）。
+    /// <para>ListInstalled 只认这个文件，缺了实例就「装了但列表里没有」；所以解包前先写一份，
+    /// 加载器装完后再按真实父版本改写一次。</para>
+    /// </summary>
+    private static void WriteInstanceSkeleton(string installRoot, string targetId, string? parent,
+        bool overwrite = false)
+    {
+        try
+        {
+            var jsonPath = Path.Combine(installRoot, $"{targetId}.json");
+            if (!overwrite && File.Exists(jsonPath))
+            {
+                LauncherLog.Debug("import", $"版本骨架已存在，保留：{jsonPath}");
+                return;
+            }
+            Directory.CreateDirectory(installRoot);
+            object skeleton = string.IsNullOrWhiteSpace(parent)
+                ? new { id = targetId, type = "release" }
+                : new { id = targetId, inheritsFrom = parent, type = "release" };
+            File.WriteAllText(jsonPath, JsonSerializer.Serialize(skeleton, JsonOpts));
+            LauncherLog.Write("import",
+                $"版本骨架已写入：{jsonPath}"
+                + (string.IsNullOrWhiteSpace(parent) ? "（暂无父版本，加载器装好后改写）" : $"，inheritsFrom={parent}"));
+        }
+        catch (Exception ex)
+        {
+            // 骨架写失败实例会隐身：记 Error 级别并带上路径，用户拿着日志能直接定位
+            LauncherLog.Error("import", $"写版本骨架失败（{targetId}）：{installRoot}", ex);
         }
     }
 
@@ -621,7 +663,8 @@ public static class ModPackDialogs
     /// 用包名建隔离实例，重复安装自动改名。仍然有进度框与结果展示。
     /// </param>
     private static async Task RunImportAsync(XamlRoot root, AppServices s, string packPath,
-        PackPreview preview, bool autoInstall = false)
+        string effective, string? normalizedWork, PackPreview preview,
+        bool autoInstall = false, string? tempSource = null)
     {
         var dotMc = s.Settings.DotMinecraft;
 
@@ -809,35 +852,62 @@ public static class ModPackDialogs
             renamed = true;
         }
         var installRoot = isolated ? Path.Combine(dotMc, "versions", targetId) : dotMc;
+        LauncherLog.Write("import",
+            $"安装目标：实例「{targetId}」，隔离={isolated}，落点 {installRoot}"
+            + (renamed ? "（同名已存在，自动改名）" : ""));
 
-        var progressDlg = new ThemedDialog
+        // 磁盘空间预检：整合包动辄几百 MB，下载到一半才报「磁盘已满」很难受。
+        // 同步做（毫秒级），不足直接弹窗，不进后台。
+        if (!DiskSpaceGuard.Check(installRoot, preview.TotalBytes, out _, out var spaceMsg))
         {
-            Title = Loc.T(autoInstall ? "安装整合包" : "导入整合包"),
-            Content = CreateProgressPanel(out var statusText, out var bar),
-            CloseButtonText = Loc.T("后台导入"),
-            XamlRoot = root,
-        };
-        _ = progressDlg.ShowAsync();
-        var dq = DispatcherQueue.GetForCurrentThread();
-        var progress = new Progress<BatchProgress>(p => dq.TryEnqueue(() =>
-        {
-            bar.Value = p.Percentage;
-            statusText.Text = p.Stage;
-        }));
+            await ErrorAsync(root, Loc.T("磁盘空间不足"),
+                new InvalidOperationException(spaceMsg ?? Loc.T("目标磁盘空间不足")));
+            return;
+        }
 
+        // 安装全程 = 调度中心的一个任务（文件下载 → 解包覆盖 → 联动装原版+加载器）。
+        // 进度条不再摆在安装弹窗里——弹窗确认后立即关闭，进度与结果全在调度中心，
+        // 未完成任务可随时取消（任务卡的取消按钮 → Cts 贯穿下载流与安装器进程）。
+        var installTask = TaskCenterService.Instance.Begin(
+            (autoInstall ? Loc.T("安装整合包 ") : Loc.T("导入整合包 ")) + targetId);
+        installTask.CanCancel = true;
+        TaskCenterService.Instance.Update(installTask, detail: Loc.T("准备中…"));
+        var ct = installTask.Cts.Token;
+        var progress = new Progress<BatchProgress>(p =>
+        {
+            // 文件阶段占 0~70%：BatchProgress.Percentage（0~100）线性映射；联动安装阶段单独推进剩余 30%
+            var frac = Math.Clamp(p.Percentage / 100.0, 0, 1);
+            TaskCenterService.Instance.Update(installTask, progress: 0.7 * frac, detail: p.Stage);
+        });
+
+        LauncherLog.Write("import", "安装已转后台（调度中心任务），进度与结果在调度中心查看");
+        _ = RunInstallInBackgroundAsync(s, packPath, effective, normalizedWork, preview,
+            targetId, isolated, renamed, installRoot, typedMc, dotMc, installTask, ct, progress,
+            tempSource);
+    }
+
+    /// <summary>
+    /// 安装执行体（后台线程）：解包 → 联动装原版/加载器 → 写实例骨架。
+    /// <para>结果不再弹窗：完成 / 失败 / 取消都落调度中心通知（NotifyFinished）。
+    /// 临时文件（拍平副本 / 归一化工作目录 / 链接下载的临时包）的清理也在这里——
+    /// 安装期间它们一直被读，调用侧绝不能提前删。</para>
+    /// </summary>
+    private static async Task RunInstallInBackgroundAsync(
+        AppServices s, string packPath, string effective, string? normalizedWork,
+        PackPreview preview, string targetId, bool isolated, bool renamed, string installRoot,
+        string? typedMc, string dotMc, AppTask installTask, CancellationToken ct,
+        IProgress<BatchProgress> progress, string? tempSource)
+    {
+        var installSw = System.Diagnostics.Stopwatch.StartNew();
         string summary;
         try
         {
-            // 磁盘空间预检：整合包动辄几百 MB，下载到一半才报「磁盘已满」很难受
-            if (!DiskSpaceGuard.Check(installRoot, preview.TotalBytes, out _, out var spaceMsg))
-            {
-                try { progressDlg.Hide(); } catch { /* 用户已关闭弹窗时忽略 */ }
-                await ErrorAsync(root, Loc.T("磁盘空间不足"),
-                    new InvalidOperationException(spaceMsg ?? Loc.T("目标磁盘空间不足")));
-                return;
-            }
-
             if (isolated) Directory.CreateDirectory(installRoot);
+            // 先写版本骨架，再解包/装加载器：解包几百 MB + 加载器下载可能几分钟，
+            // 这期间实例目录已经存在但没有 <id>.json → ListInstalled 扫不到 → 用户看到
+            // 「装了，列表里没有」（2026-11-06 用户实测：解包完成、Forge 还在下时就这状态）。
+            // 骨架先让实例可见、可点击；加载器装完后再改写 inheritsFrom。
+            if (isolated) WriteInstanceSkeleton(installRoot, targetId, preview.GameVersion);
             var result = preview.Format switch
             {
                 ModPackFormat.CurseForge => await s.CurseForgePacks.InstallAsync(packPath, s.Settings, installRoot, progress: progress),
@@ -856,33 +926,35 @@ public static class ModPackDialogs
                     typedMc, progress),
                 _ => await s.MrPack.InstallAsync(packPath, s.Settings, installRoot, progress: progress),
             };
-            summary = await MrPackFlow.EnsureGameAndLoaderAsync(result, s, progress);
+            // 联动安装（原版 + 加载器）占整体进度的 70~100%：同一任务内连续推进，
+            // 「安装加载器」就是安装过程的一部分，不再单独立阶段
+            var loaderProgress = new Progress<BatchProgress>(p =>
+            {
+                var frac = Math.Clamp(p.Percentage / 100.0, 0, 1);
+                TaskCenterService.Instance.Update(installTask, progress: 0.7 + 0.3 * frac, detail: p.Stage);
+            });
+            (summary, var installedLoaderId) =
+                await MrPackFlow.EnsureGameAndLoaderAsync(result, s, loaderProgress, ct);
             if (isolated)
             {
                 // 版本骨架：父版本优先指向联动装好的加载器，否则退回首层原版。
                 // **必须写**：ListInstalled 只认 versions/<id>/<id>.json，缺了文件这个实例
                 // 就"装了但列表里没有"，启动时还会报「版本不存在」（实测踩过）。
                 // 包没声明 MC 版本时（部分 MultiMC/HMCL 包），用预览里嗅出来的版本兜底。
-                var parent = LoaderVersionId(dotMc, result.GameVersion, result.Dependencies)
+                // 这里总是重写：前面可能已经写过「父版本=原版」的骨架，加载器装好后要升级成加载器。
+                // 加载器 id 用**实际装出的目录名**：旧版 Forge 安装器装出的目录是
+                // <mc>-Forge<build>-<mc>，按依赖拼出来的名字对不上（issue #11）。
+                var parent = installedLoaderId
+                    ?? LoaderVersionId(dotMc, result.GameVersion, result.Dependencies)
                     ?? (string.IsNullOrEmpty(result.GameVersion) ? preview.GameVersion : result.GameVersion);
-                var jsonPath = Path.Combine(installRoot, $"{targetId}.json");
-                if (!File.Exists(jsonPath))
+                if (string.IsNullOrWhiteSpace(parent))
                 {
-                    if (string.IsNullOrWhiteSpace(parent))
-                    {
-                        // 连预览都推不出 MC 版本：至少写一个能扫到的最小 JSON，
-                        // 否则实例在列表里彻底隐身（比"能看见但缺父版本"更难排查）
-                        LauncherLog.Write("modpack",
-                            $"整合包 {Path.GetFileName(packPath)} 推不出 MC 版本，仍写入最小版本 JSON 保证可被识别");
-                        File.WriteAllText(jsonPath,
-                            JsonSerializer.Serialize(new { id = targetId, type = "release" }, JsonOpts));
-                    }
-                    else
-                    {
-                        var skeleton = new { id = targetId, inheritsFrom = parent, type = "release" };
-                        File.WriteAllText(jsonPath, JsonSerializer.Serialize(skeleton, JsonOpts));
-                    }
+                    // 连预览都推不出 MC 版本：至少写一个能扫到的最小 JSON，
+                    // 否则实例在列表里彻底隐身（比"能看见但缺父版本"更难排查）
+                    LauncherLog.Write("modpack",
+                        $"整合包 {Path.GetFileName(packPath)} 推不出 MC 版本，仍写入最小版本 JSON 保证可被识别");
                 }
+                WriteInstanceSkeleton(installRoot, targetId, parent, overwrite: true);
                 // Technic 收尾：bin/modpack.jar 内的 version.json 才是真正的版本声明
                 // （自带 mainClass / libraries / 启动参数），骨架之上覆盖成正式版本 JSON
                 if (preview.Format == ModPackFormat.Technic)
@@ -894,31 +966,74 @@ public static class ModPackDialogs
                 store.Set(targetId, new VersionProfile { Isolation = "isolated" });
                 store.Save();
             }
+
+            if (renamed) summary += Loc.T("（同名版本已存在，已自动改名）");
+            LauncherLog.Write("import",
+                $"导入完成（安装段 {installSw.Elapsed.TotalSeconds:F1}s）：{targetId}（{preview.Format}），"
+                + $"隔离={isolated}，{summary.Replace('\n', ' ')}");
+            TaskCenterService.Instance.Complete(installTask, summary);
+        }
+        catch (OperationCanceledException) when (installTask.State != AppTaskState.Running)
+        {
+            // 调度中心取消（Cancel 已把任务置为 Cancelled 并发通知）：静默收尾即可
+            LauncherLog.Write("import", $"导入已取消：{Path.GetFileName(packPath)}（{targetId}）");
         }
         catch (Exception ex)
         {
-            try { progressDlg.Hide(); } catch { /* 用户已关闭弹窗时忽略 */ }
-            // 导入失败时实例目录里可能已经有半截文件：留着会在版本列表里显示成一个坏版本。
-            // 隔离实例是我们刚建的，直接删掉；共享目录不能乱删，只提示用户手动清理。
+            // 失败先落日志再进调度中心：日志带包名/格式/目标/耗时，排障全靠它
+            LauncherLog.Error("import",
+                $"导入失败（安装段已进行 {installSw.Elapsed.TotalSeconds:F1}s）：{Path.GetFileName(packPath)}"
+                + $" 格式={preview.Format} 目标={installRoot}", ex);
+            // 导入失败时实例目录里可能已经有半截文件。现在骨架 JSON 是先写的，
+            // 只要目录里有内容就**保留**：删掉等于把已经解好的几百 MB 白扔，
+            // 而且用户看到的就是「装了、列表里没有」（骨架被一起删了）。
+            // 保留的实例会出现在列表里，重新导入同名版本可以补齐（会走 NextVersionName 或覆盖）。
+            var keptInstance = false;
             if (isolated)
             {
-                try { Directory.Delete(installRoot, recursive: true); } catch { /* 清理失败就算了 */ }
+                try
+                {
+                    keptInstance = Directory.Exists(installRoot)
+                                   && Directory.EnumerateFileSystemEntries(installRoot).Any();
+                }
+                catch { /* 读目录失败按未保留处理 */ }
+
+                if (!keptInstance)
+                {
+                    try { Directory.Delete(installRoot, recursive: true); } catch { /* 清理失败就算了 */ }
+                }
+                else
+                {
+                    LauncherLog.Write("import", $"实例目录保留：{installRoot}（文件未装完，可在版本列表里重试）");
+                }
             }
             else
             {
                 LauncherLog.Write("modpack",
                     $"导入失败，共享目录 {dotMc} 里可能残留部分文件，请检查 mods / config 等目录");
             }
-            await ErrorAsync(root, Loc.T("导入失败"), ex);
-            return;
+            var failDetail = ex.Message
+                + (keptInstance ? Loc.T("（实例已保留，重新导入可补齐）") : "");
+            TaskCenterService.Instance.Fail(installTask, failDetail);
         }
-        try { progressDlg.Hide(); } catch { /* 用户已关闭弹窗时忽略 */ }
-
-        var message = isolated
-            ? Loc.T("已创建版本「{0}」。\n{1}", targetId, summary)
-            : Loc.T("已写入共享 .minecraft 目录。\n{0}", summary);
-        if (renamed) message += Loc.T("\n（同名版本已存在，已自动改名）");
-        await InfoAsync(root, Loc.T("导入完成"), message);
+        finally
+        {
+            installSw.Stop();
+            // 临时文件清理（拍平副本 / 归一化工作目录 / 链接下载的临时包）：
+            // 安装期间它们一直被读，只有现在（成功 / 失败 / 取消都到了终点）才能删
+            if (!ReferenceEquals(effective, packPath))
+            {
+                try { File.Delete(effective); } catch { /* 临时包清理失败可忽略 */ }
+            }
+            if (normalizedWork is not null)
+            {
+                try { Directory.Delete(normalizedWork, recursive: true); } catch { }
+            }
+            if (tempSource is not null && File.Exists(tempSource))
+            {
+                try { File.Delete(tempSource); } catch { }
+            }
+        }
     }
 
     /// <summary>从链接导入：粘贴 Modrinth / CurseForge 整合包页或压缩包直链 → 下载 → 走统一导入流程</summary>
@@ -964,8 +1079,8 @@ public static class ModPackDialogs
         }
         if (packPath is null) return;
 
-        try { await ImportAsync(root, s, packPath); }
-        finally { try { File.Delete(packPath); } catch { /* 临时包清理失败可忽略 */ } }
+        // 临时包（链接下载产物）的删除职责在后台安装任务的 finally 里：安装期间它一直被读
+        await ImportAsync(root, s, packPath, autoInstall: false, tempSource: packPath);
     }
 
     /// <summary>解析链接 → 下载到临时包，返回临时包路径</summary>

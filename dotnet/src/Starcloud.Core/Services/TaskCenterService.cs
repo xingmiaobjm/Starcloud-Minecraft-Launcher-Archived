@@ -30,6 +30,13 @@ public sealed class AppTask
 
     /// <summary>竞速下载各源实时贡献（非竞速任务为空）</summary>
     public List<AppTaskMirror> Mirrors { get; internal set; } = [];
+
+    /// <summary>
+    /// 调度中心要不要展示「取消」按钮。
+    /// <para>只有把 <see cref="Cts"/> 真正接进执行链的任务才置位——聚合型任务
+    /// （「资源下载」是全部下载活动的总速度展示、「多源竞速下载」是竞速聚合）取消没有意义。</para>
+    /// </summary>
+    public bool CanCancel { get; set; }
 }
 
 /// <summary>调度中心（单例）：Begin 登记 → Update 报告进度 → Complete / Fail 收尾。</summary>

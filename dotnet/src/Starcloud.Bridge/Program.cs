@@ -85,6 +85,9 @@ public static class Program
 
         // 数据根由拉起方（Flutter 壳）经环境变量注入，两端共享同一份数据。
         _settings = LauncherSettings.Load();
+        // 桥接没有 UI，日志文件是它唯一的诊断出口：强度无条件锁到调试档，
+        // Debug/Trace（逐条目细节）全量落盘 —— 排障全靠它，丢细节等于瞎（2026-11-07 教训）。
+        LauncherLog.SetFloor(LauncherLog.LogIntensity.Debug);
         _download = new DownloadService(() => _settings);
         _manifest = new ManifestService(_download);
         _installer = new InstallerService(_download);
@@ -489,6 +492,29 @@ public static class Program
                 _settings.LastVersion = string.IsNullOrEmpty(versionId) ? null : versionId;
                 _settings.Save();
                 return new { ok = true, lastVersion = _settings.LastVersion };
+            }
+
+            case "versions.setMarks":
+            {
+                // 置顶 / 收藏标记（Win 端主页版本卡的标记口径一致：存实例档案）。
+                // 两个开关都可选：传了才改，没传保持原值。
+                var versionId = p.GetProperty("versionId").GetString()!;
+                if (!Directory.Exists(Path.Combine(_settings.DotMinecraft, "versions", versionId)))
+                    throw new Exception($"版本目录不存在：{versionId}");
+                var store = new InstanceSettingsStore(_settings.DotMinecraft);
+                var profile = store.Get(versionId);
+                if (p.TryGetProperty("pinned", out var pin) && IsBool(pin))
+                    profile.Pinned = pin.GetBoolean();
+                if (p.TryGetProperty("favorite", out var fav) && IsBool(fav))
+                    profile.Favorite = fav.GetBoolean();
+                store.Set(versionId, profile);
+                store.Save();
+                return new
+                {
+                    ok = true,
+                    pinned = profile.Pinned,
+                    favorite = profile.Favorite,
+                };
             }
 
             case "saves.icon":
@@ -1824,6 +1850,13 @@ public static class Program
                     _settings.DeviceP2PCrossAccount = p2px.GetBoolean();
                 if (p.TryGetProperty("microsoftTokenPersist", out var mtp) && IsBool(mtp))
                     _settings.MicrosoftTokenPersist = mtp.GetBoolean();
+                if (p.TryGetProperty("homeVersionCardMode", out var hvcm) &&
+                    hvcm.ValueKind == JsonValueKind.String)
+                {
+                    var mode = hvcm.GetString() ?? "installed";
+                    if (mode is "installed" or "favorites" or "pinned")
+                        _settings.HomeVersionCardMode = mode;
+                }
                 if (p.TryGetProperty("autoUpdateEnabled", out var aue) && IsBool(aue))
                     _settings.AutoUpdateEnabled = aue.GetBoolean();
                 if (p.TryGetProperty("updateManifestUrl", out var umu))
@@ -2613,12 +2646,41 @@ public static class Program
     }
 
     /// <summary>整合包导入核心（文件导入与「下载页一键安装整合包」共用）。</summary>
+    /// <summary>写隔离实例的版本骨架（父版本未知时写最小 JSON，保证能被 ListInstalled 扫到）。</summary>
+    private static void WriteInstanceSkeleton(string installRoot, string targetId, string? parent,
+        bool overwrite = false)
+    {
+        try
+        {
+            var jsonPath = Path.Combine(installRoot, $"{targetId}.json");
+            if (!overwrite && File.Exists(jsonPath)) return;
+            Directory.CreateDirectory(installRoot);
+            object skeleton = string.IsNullOrWhiteSpace(parent)
+                ? new { id = targetId, type = "release" }
+                : new { id = targetId, inheritsFrom = parent, type = "release" };
+            File.WriteAllText(jsonPath, JsonSerializer.Serialize(skeleton, JsonOpts));
+        }
+        catch (Exception ex)
+        {
+            LauncherLog.Write("import", $"写版本骨架失败（{targetId}）：{ex.Message}");
+        }
+    }
+
     private static async Task<object> ImportPackCoreAsync(
         TextWriter stdout, string packPath, string targetId, bool isolated,
         string? mcVersion, string? contentRoot)
     {
+        // 与 Win 端 ModPackDialogs 同口径的分段计时日志：排障时两边日志长得一样
+        var totalSw = System.Diagnostics.Stopwatch.StartNew();
+        LauncherLog.Write("import",
+            $"开始导入（桥接，isolated={isolated}）：{packPath}"
+            + $"（{new FileInfo(packPath).Length / 1048576.0:F1} MB）"
+            + (mcVersion is { Length: > 0 } ? $"，指定 mc={mcVersion}" : ""));
+        var sw = System.Diagnostics.Stopwatch.StartNew();
         var probe = ModPackDetector.Detect(packPath)
             ?? throw new Exception("未能识别整合包格式。");
+        LauncherLog.Debug("import",
+            $"识别为 {probe.Format}，根={probe.Root ?? "(包根)"}，{sw.ElapsedMilliseconds} ms");
         var effective = probe.Format == ModPackFormat.Raw
             ? packPath
             : ModPackArchive.FlattenIfNested(packPath, probe);
@@ -2638,7 +2700,13 @@ public static class Program
                 : _settings.DotMinecraft;
             var progress = new Progress<BatchProgress>(b =>
                 Emit(stdout, "modpack.progress", new { stage = b.Stage, percent = b.Percentage }));
-            if (isolated) Directory.CreateDirectory(installRoot);
+            if (isolated)
+            {
+                Directory.CreateDirectory(installRoot);
+                // 先写骨架再解包/装加载器：ListInstalled 只认 versions/<id>/<id>.json，
+                // 缺了这个文件实例就「装了但列表里没有」（与 Win 端 ModPackDialogs 同口径）。
+                WriteInstanceSkeleton(installRoot, targetId, null);
+            }
             var result = probe.Format switch
             {
                 ModPackFormat.CurseForge => await _cfPacks.InstallAsync(effective, _settings, installRoot, null, progress),
@@ -2646,22 +2714,32 @@ public static class Program
                 ModPackFormat.Raw => await InstallPackRawAsync(effective, contentRoot ?? "", installRoot, mcVersion ?? "", progress),
                 _ => await _mrPack.InstallAsync(effective, _settings, installRoot, null, progress),
             };
-            var summary = await EnsurePackGameAndLoaderAsync(result, progress);
+            var (summary, installedLoaderId) = await EnsurePackGameAndLoaderAsync(result, progress);
             if (isolated)
             {
-                var parent = PackLoaderVersionId(_settings.DotMinecraft, result.GameVersion, result.Dependencies)
+                // 骨架父版本用**实际装出的加载器目录名**（旧版 Forge 是 <mc>-Forge<build>-<mc>，
+                // 按依赖拼的名字对不上 —— issue #11）
+                var parent = installedLoaderId
+                    ?? PackLoaderVersionId(_settings.DotMinecraft, result.GameVersion, result.Dependencies)
                     ?? result.GameVersion;
-                var jsonPath = Path.Combine(installRoot, $"{targetId}.json");
-                if (!File.Exists(jsonPath) && parent.Length > 0)
-                {
-                    var skeleton = new { id = targetId, inheritsFrom = parent, type = "release" };
-                    File.WriteAllText(jsonPath, JsonSerializer.Serialize(skeleton, JsonOpts));
-                }
+                WriteInstanceSkeleton(installRoot, targetId, parent, overwrite: true);
                 var store = new InstanceSettingsStore(_settings.DotMinecraft);
                 store.Set(targetId, new VersionProfile { Isolation = "isolated" });
                 store.Save();
             }
+            totalSw.Stop();
+            LauncherLog.Write("import",
+                $"导入完成（共 {totalSw.Elapsed.TotalSeconds:F1}s）：{targetId}（{probe.Format}），"
+                + $"隔离={isolated}，{summary}");
             return new { ok = true, targetId, renamed, isolated, summary, gameVersion = result.GameVersion };
+        }
+        catch (Exception ex)
+        {
+            // 桥接侧失败同样必须落日志：Flutter 壳只拿到一条错误消息，细节全靠这里
+            LauncherLog.Error("import",
+                $"导入失败（已进行 {totalSw.Elapsed.TotalSeconds:F1}s）：{Path.GetFileName(packPath)}"
+                + $" 格式={probe.Format} 目标={targetId}", ex);
+            throw;
         }
         finally
         {
@@ -2924,18 +3002,35 @@ public static class Program
     }
 
     /// <summary>按整合包依赖联动安装原版与加载器；返回中文摘要（Win MrPackFlow 同款）。</summary>
-    private static async Task<string> EnsurePackGameAndLoaderAsync(
+    private static async Task<(string Summary, string? LoaderVersionId)> EnsurePackGameAndLoaderAsync(
         MrPackInstallResult result, IProgress<BatchProgress>? progress)
     {
         var game = result.GameVersion;
         var parts = new List<string>();
+        string? installedLoaderId = null;
+        LauncherLog.Write("modpack",
+            $"联动安装开始：mc={game}，依赖 [{string.Join("，", result.Dependencies.Select(kv => $"{kv.Key}={kv.Value}"))}]");
         if (!string.IsNullOrEmpty(game))
         {
             if (!_installer.IsInstalled(_settings.DotMinecraft, game))
             {
                 var entry = await FindManifestEntryAsync(game);
+                var sw = System.Diagnostics.Stopwatch.StartNew();
                 if (entry is not null)
+                {
+                    LauncherLog.Write("modpack", $"原版 {game} 未安装，开始安装（清单 URL {entry.Url}）");
                     await _installer.InstallVanillaAsync(game, entry.Url, _settings, progress);
+                    LauncherLog.Write("modpack", $"原版 {game} 安装完成，{sw.Elapsed.TotalSeconds:F1}s");
+                }
+                else
+                {
+                    LauncherLog.Write("modpack",
+                        $"官方清单里没有 {game}：跳过原版安装，启动该整合包会因缺父版本失败");
+                }
+            }
+            else
+            {
+                LauncherLog.Debug("modpack", $"原版 {game} 已安装，跳过");
             }
             parts.Add($"Minecraft {game}");
 
@@ -2946,34 +3041,56 @@ public static class Program
                 javaMajor = JavaRequirement.Resolve(game, v.JavaVersion);
             }
             catch { }
+            LauncherLog.Debug("modpack", $"加载器安装按 Java {javaMajor} 走");
 
             if (result.Dependencies.TryGetValue("fabric-loader", out var fab))
             {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                LauncherLog.Write("modpack", $"开始安装 Fabric {fab}（目标版本 fabric-loader-{fab}-{game}）");
                 await _installer.InstallFabricAsync(game, fab, _settings, progress);
+                LauncherLog.Write("modpack", $"Fabric {fab} 安装完成，{sw.Elapsed.TotalSeconds:F1}s");
                 parts.Add($"Fabric {fab}");
             }
             if (result.Dependencies.TryGetValue("quilt-loader", out var quilt))
             {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                LauncherLog.Write("modpack", $"开始安装 Quilt {quilt}（目标版本 quilt-loader-{quilt}-{game}）");
                 await _installer.InstallQuiltAsync(game, quilt, _settings, progress);
+                LauncherLog.Write("modpack", $"Quilt {quilt} 安装完成，{sw.Elapsed.TotalSeconds:F1}s");
                 parts.Add($"Quilt {quilt}");
             }
             if (result.Dependencies.TryGetValue("forge", out var forge))
             {
-                await _forge.InstallViaInstallerAsync(
-                    ForgeInstallerService.ForgeInstallerUrl(game, forge), game, javaMajor, _settings, progress);
+                var url = ForgeInstallerService.ForgeInstallerUrl(game, forge);
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                LauncherLog.Write("modpack", $"开始安装 Forge {forge}（安装器 {url}，Java {javaMajor}）");
+                var installed = await _forge.InstallViaInstallerAsync(url, game, javaMajor, _settings, progress);
+                installedLoaderId ??= installed;
+                LauncherLog.Write("modpack", $"Forge {forge} 安装完成，{sw.Elapsed.TotalSeconds:F1}s（版本 {installed ?? $"{game}-forge-{forge}"}）");
                 parts.Add($"Forge {forge}");
             }
             if (result.Dependencies.TryGetValue("neoforge", out var neo))
             {
-                await _forge.InstallViaInstallerAsync(
-                    ForgeInstallerService.NeoForgeInstallerUrl(game, neo), game, javaMajor, _settings, progress);
+                var url = ForgeInstallerService.NeoForgeInstallerUrl(game, neo);
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                LauncherLog.Write("modpack", $"开始安装 NeoForge {neo}（安装器 {url}，Java {javaMajor}）");
+                var installed = await _forge.InstallViaInstallerAsync(url, game, javaMajor, _settings, progress);
+                installedLoaderId ??= installed;
+                LauncherLog.Write("modpack", $"NeoForge {neo} 安装完成，{sw.Elapsed.TotalSeconds:F1}s（版本 {installed ?? $"neoforge-{neo}"}）");
                 parts.Add($"NeoForge {neo}");
             }
         }
+        else
+        {
+            LauncherLog.Write("modpack",
+                "包依赖里没有 minecraft 版本：跳过原版/加载器联动，实例骨架将使用预览嗅探的版本");
+        }
 
-        return parts.Count > 0
+        var summary = parts.Count > 0
             ? "已联动安装 " + string.Join(" + ", parts)
             : $"共下载 {result.DownloadedFiles} 个文件";
+        LauncherLog.Write("modpack", $"联动安装结束：{summary}");
+        return (summary, installedLoaderId);
     }
 
     /// <summary>名称冲突时递增 " (n)"。</summary>
@@ -3106,6 +3223,7 @@ public static class Program
         p2pInternetUploadMbps = _settings.P2pInternetUploadMbps,
         deviceP2pCrossAccount = _settings.DeviceP2PCrossAccount,
         microsoftTokenPersist = _settings.MicrosoftTokenPersist,
+        homeVersionCardMode = _settings.HomeVersionCardMode ?? "installed",
         autoUpdateEnabled = _settings.AutoUpdateEnabled,
         updateManifestUrl = _settings.UpdateManifestUrl ?? "",
     };
@@ -3905,6 +4023,10 @@ public static class Program
             lastPlayedAt = instances.Get(info.Id).LastPlayedAt?.ToString("O"),
             isDefault = _settings.LastVersion == info.Id,
             isolated = _settings.VersionIsolated,
+            favorite = instances.Get(info.Id).Favorite,
+            pinned = instances.Get(info.Id).Pinned,
+            playSeconds = instances.Get(info.Id).PlaySeconds,
+            iconPath = instances.Get(info.Id).IconPath ?? "",
         };
     }
 

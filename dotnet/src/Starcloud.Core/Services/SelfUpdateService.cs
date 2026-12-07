@@ -73,6 +73,14 @@ public sealed class SelfUpdateService
     /// <summary>兼容旧代码：正式版清单完整地址</summary>
     public const string DefaultManifestUrl = ManifestBaseUrl + "latest.json";
 
+    /// <summary>
+    /// 测试注入：把内置清单目录换成本地假服务器（渠道回落整条链路要能端到端跑）。
+    /// 生产路径恒为 null，<see cref="ManifestBaseUrl"/> 才是线上地址。
+    /// </summary>
+    internal static string? ManifestBaseOverride { get; set; }
+
+    private static string ManifestBase => ManifestBaseOverride ?? ManifestBaseUrl;
+
     /// <summary>渠道 → 清单文件名（release 保持 latest.json 不变，向后兼容）</summary>
     public static string ManifestFileName(string? channel) => channel?.Trim().ToLowerInvariant() switch
     {
@@ -118,7 +126,7 @@ public sealed class SelfUpdateService
         {
             var s = _settings().UpdateManifestUrl?.Trim();
             if (!string.IsNullOrWhiteSpace(s)) return s!;
-            return ManifestBaseUrl + ManifestFileName(_settings().ReleaseChannel);
+            return ManifestBase + ManifestFileName(_settings().ReleaseChannel);
         }
     }
 
@@ -208,6 +216,8 @@ public sealed class SelfUpdateService
     public async Task<UpdateManifest> FetchManifestAsync(CancellationToken ct = default)
     {
         var url = ManifestUrl;
+        LastManifestUrl = null;           // 每次检查重新记账，别把上一次的回落地址留下来
+        LastManifestFellBackToRelease = false;
         try
         {
             return await FetchManifestFromAsync(url, ct);
@@ -219,12 +229,20 @@ public sealed class SelfUpdateService
             LauncherLog.Write("update",
                 $"渠道清单 {Path.GetFileName(url)} 未部署（404），回落到正式版 latest.json");
             LastManifestFellBackToRelease = true;
-            return await FetchManifestFromAsync(ManifestBaseUrl + "latest.json", ct);
+            return await FetchManifestFromAsync(ManifestBase + "latest.json", ct);
         }
     }
 
     /// <summary>本次检查是否因为渠道清单缺失而回落到了正式版（UI 可提示）</summary>
     public bool LastManifestFellBackToRelease { get; private set; }
+
+    /// <summary>
+    /// **本次实际取到的**清单地址（回落时是 latest.json，而不是带渠道名的那份）。
+    /// <para>签名文件与更新包都必须按它解析：原来统一用 <see cref="ManifestUrl"/>，
+    /// 于是 alpha 渠道回落成功后，验签仍去取 <c>latest-alpha.json.sig</c>（404），
+    /// 整次检查以「HTTP 404」失败告终 —— 回落等于没发生（2026-11-06 日志复现）。</para>
+    /// </summary>
+    public string? LastManifestUrl { get; private set; }
 
     private async Task<UpdateManifest> FetchManifestFromAsync(string url, CancellationToken ct)
     {
@@ -233,9 +251,10 @@ public sealed class SelfUpdateService
         // 遇到开头 U+FEFF 会直接判为非法 JSON。生成端已经改成无 BOM 写出，
         // 这里再兜一层，免得手工传的清单把自动更新整条路堵死。
         var json = (await _http.GetStringAsync(url, ct)).TrimStart('\uFEFF');
-        await VerifyManifestSignatureAsync(json, ct);
+        await VerifyManifestSignatureAsync(url, json, ct);
         var m = JsonSerializer.Deserialize<UpdateManifest>(json, JsonOptions)
                 ?? throw new InvalidDataException("清单为空");
+        LastManifestUrl = url;
         return m;
     }
 
@@ -258,18 +277,20 @@ public sealed class SelfUpdateService
     /// 清单 ECDSA P-256 验签：对清单原始字节（去 BOM 后）验签，签名在同目录 .sig 文件。
     /// 验签失败直接拒绝本次更新——这是「清单被篡改 = 推任意 exe」的唯一根治手段。
     /// </summary>
-    internal async Task VerifyManifestSignatureAsync(string json, CancellationToken ct = default)
+    internal async Task VerifyManifestSignatureAsync(string manifestUrl, string json,
+        CancellationToken ct = default)
     {
         // 唯一的跳过路径，且只在 Debug 构建里存在：显式置位测试开关 + 地址为本机。
         // 不存在按 host 自动跳过的分支——那会让「设置里改个 URL」绕过整段验签。
 #if DEBUG
         if (AllowUnsignedManifestForTests &&
-            Uri.TryCreate(ManifestUrl, UriKind.Absolute, out var uri) &&
+            Uri.TryCreate(manifestUrl, UriKind.Absolute, out var uri) &&
             uri.Host is "localhost" or "127.0.0.1" or "[::1]")
             return;
 #endif
 
-        var sigText = (await _http.GetStringAsync(ManifestUrl + ".sig", ct)).Trim();
+        // 签名必须跟着**实际取到的清单**走：渠道回落正式版时这里也必须是 latest.json.sig
+        var sigText = (await _http.GetStringAsync(manifestUrl + ".sig", ct)).Trim();
         VerifyWithKey(ManifestSigningPublicKeyHex, json, sigText);
     }
 
@@ -344,7 +365,8 @@ public sealed class SelfUpdateService
     private Uri ResolveArtifactUrl(string fileName)
     {
         // 产物地址与清单同源：Release 只认 https；Debug 额外放行本机 http 联调
-        if (!Uri.TryCreate(ManifestUrl, UriKind.Absolute, out var baseUri))
+        var manifestUrl = LastManifestUrl ?? ManifestUrl;
+        if (!Uri.TryCreate(manifestUrl, UriKind.Absolute, out var baseUri))
             throw new InvalidOperationException($"清单地址无效：{ManifestUrl}");
 #if DEBUG
         if (baseUri.Scheme != Uri.UriSchemeHttps &&
@@ -352,7 +374,7 @@ public sealed class SelfUpdateService
 #else
         if (baseUri.Scheme != Uri.UriSchemeHttps)
 #endif
-            throw new InvalidOperationException($"更新源必须使用 https：{ManifestUrl}");
+            throw new InvalidOperationException($"更新源必须使用 https：{manifestUrl}");
         return new Uri(baseUri, fileName);
     }
 

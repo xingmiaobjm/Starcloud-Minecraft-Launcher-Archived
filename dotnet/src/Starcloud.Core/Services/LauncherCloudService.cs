@@ -33,6 +33,13 @@ public sealed record LauncherRemoteConfig
     [JsonPropertyName("notice")]
     public string? Notice { get; init; }
 
+    /// <summary>
+    /// 反馈表单地址（双击标题 → 诊断弹窗里的「打开反馈表单」）。云端可静默换链接，
+    /// 不必发版；字段缺失时用内置默认值，非法地址由 <see cref="LauncherCloudService"/> 回落。
+    /// </summary>
+    [JsonPropertyName("feedback_url")]
+    public string? FeedbackUrl { get; init; } = FeedbackLink.Default;
+
     public static LauncherRemoteConfig Default { get; } = new();
 }
 
@@ -57,6 +64,12 @@ public sealed class LauncherCloudService
 
     public LauncherRemoteConfig Config { get; private set; } = LauncherRemoteConfig.Default;
 
+    /// <summary>
+    /// 当前生效的反馈表单地址：永远可用（云端没配/配错都回落到内置飞书表单）。
+    /// 每次现取，避免 UI 拿到未清洗的值。
+    /// </summary>
+    public string FeedbackUrl => FeedbackLink.Sanitize(Config.FeedbackUrl);
+
     /// <summary>配置刷新完成（含失败回落默认值）。UI 订阅它动态显隐受云控的功能入口。</summary>
     public event Action? ConfigChanged;
 
@@ -76,10 +89,19 @@ public sealed class LauncherCloudService
             }
             var text = await resp.Content.ReadAsStringAsync(ct);
             if (string.IsNullOrWhiteSpace(text)) return;
-            Config = JsonSerializer.Deserialize<LauncherRemoteConfig>(text, JsonOpts) ?? Config;
+            var parsed = JsonSerializer.Deserialize<LauncherRemoteConfig>(text, JsonOpts);
+            if (parsed is null) return;
+
+            // 反馈链接是"点一下就开浏览器"的字段：只放行 https + 自有/飞书域名，
+            // 其余回落内置地址（远程配置被篡改时不能变成任意跳转）。
+            var feedbackUrl = FeedbackLink.Sanitize(parsed.FeedbackUrl);
+            if (!string.Equals(feedbackUrl, (parsed.FeedbackUrl ?? "").Trim(), StringComparison.Ordinal))
+                LauncherLog.Write("cloud", $"远程配置的 feedback_url 不合法，已回落内置表单：{parsed.FeedbackUrl}");
+            Config = parsed with { FeedbackUrl = feedbackUrl };
+
             LauncherLog.Write("cloud",
                 $"远程配置：silent_update={Config.SilentUpdate} s3_mirror={Config.S3Mirror} "
-                + $"multiplayer={Config.Multiplayer}"
+                + $"multiplayer={Config.Multiplayer} feedback_url={Config.FeedbackUrl}"
                 + (string.IsNullOrEmpty(Config.Notice) ? "" : $" notice={Config.Notice}"));
             ConfigChanged?.Invoke();
         }

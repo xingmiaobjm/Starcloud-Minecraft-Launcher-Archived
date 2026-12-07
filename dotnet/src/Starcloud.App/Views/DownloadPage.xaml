@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <Page
     x:Class="Starcloud.App.Views.DownloadPage"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -1181,10 +1181,8 @@
             <StackPanel Grid.Column="1" VerticalAlignment="Top" Spacing="8">
                 <InfoBar x:Name="ErrorBar" Severity="Error" IsOpen="False" IsClosable="True" loc:Loc.Title="操作失败" />
                 <InfoBar x:Name="OkBar" Severity="Success" IsOpen="False" IsClosable="True" loc:Loc.Title="完成" />
-                <ProgressBar x:Name="InstallProgress" IsIndeterminate="True" Visibility="Collapsed" />
-                <TextBlock x:Name="ProgressText" FontSize="12" Visibility="Collapsed"
-                           Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                           TextTrimming="CharacterEllipsis" />
+                <!-- 搜索专用：安装进度已迁到调度中心，这里只剩搜索指示 -->
+                <ProgressBar x:Name="SearchProgress" IsIndeterminate="True" Visibility="Collapsed" />
             </StackPanel>
         </Grid>
     </Grid>

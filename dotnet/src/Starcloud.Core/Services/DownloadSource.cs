@@ -51,15 +51,15 @@ public sealed class DownloadSourceRegistry
     /// 自动模式下的候选镜像（不含官方），**顺序即默认优先级**。
     /// <para>2026-10-31：BMCLAPI 已升级为 OpenBMCLAPI，会把下载路由到官方较慢的源 ——
     /// 降到池子末位（健康度评分仍能让快源上浮，但冷启动时不再让它打头阵）。</para>
-    /// <para>SJTU（上海交大）与 Starcloud S3（自家对象存储的热门版本缓存）都在 BMCLAPI 之前。
-    /// RainYun 不在这里：它的镜像根本没有任何 Minecraft 文件，请求会返回站点 HTML
-    /// （2026-09-22 实测。元数据请求拿到 HTML 会直接 JSON 解析失败，比"慢"更糟）。
-    /// 源类型与改写规则保留，用户显式在设置里选它时仍会生效。</para>
+    /// <para>RainYun 与 SJTU 不在这里，但仍然可以显式选择：
+    /// RainYun 的镜像根下没有任何 Minecraft 文件，请求返回站点 HTML（2026-09-22 实测）；
+    /// 上海交大镜像整站 404（2026-11-06 复测 <c>/mc/game/version_manifest_v2.json</c> 仍是 404），
+    /// 留在池里只会让每次元数据请求先空撞一次，日志里刷满「返回 404 → 换下一个源」。
+    /// 源类型与改写规则保留，用户显式在设置里选它们时仍会生效。</para>
     /// </summary>
     private static readonly SourceKind[] MirrorKinds =
         [
             SourceKind.Fastmirror,
-            SourceKind.Sjtu,
             SourceKind.Starcloud,
             SourceKind.Custom,
             SourceKind.Bmclapi,
@@ -190,6 +190,19 @@ public sealed class DownloadSourceRegistry
     public static bool IsMojangHost(string host) =>
         host.Length > 0 && MojangPrefixes.Any(p =>
             host.Equals(p["https://".Length..], StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// 公共 CDN 关键词：这类主机（Cloudflare / Bunny 等全球分发网络）按连接数限速而非按 IP 限流，
+    /// 高并发是安全的 —— 分片并发上限可以开到 16（镜像网关仍保持 8，它们按 IP 限流，见 ParallelGovernor）。
+    /// </summary>
+    private static readonly string[] PublicCdnKeywords =
+    [
+        "modrinth", "curseforge", "bunnycdn", "bunny.net", "cloudflare", "github",
+    ];
+
+    /// <summary>主机是否是公共内容分发 CDN（Modrinth / CurseForge 等，连接数越多吞吐越高）</summary>
+    public static bool IsPublicCdnHost(string host) =>
+        PublicCdnKeywords.Any(k => host.Contains(k, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>取 URL 的主机名（解析失败时原样返回，仅用于按主机记忆状态）</summary>
     internal static string HostOf(string url) =>

@@ -56,26 +56,124 @@ internal static class Program
         }
 
         // 单文件排障：--fetch <url> 直接跑一次真实下载，打印引擎日志（含失败原因）
+        // --repeat N 在同一进程内重复下载 N 次（每次都下到新的临时目录，不会命中"文件已存在"），
+        // 用来比较「单连接 vs 多连接」这种只差几十毫秒到几秒的改动 —— 进程启动开销不进样本。
         var fetch = Arg(args, "--fetch");
         if (fetch is not null)
         {
-            var dotMc = Path.Combine(Path.GetTempPath(), "sc-fetch-" + Guid.NewGuid().ToString("N")[..8]);
-            Directory.CreateDirectory(dotMc);
-            var settings = new LauncherSettings { DotMinecraft = dotMc, DownloadSource = "auto" };
-            var service = new DownloadService(() => settings) { Log = Console.WriteLine };
-            var dest = Path.Combine(dotMc, Path.GetFileName(new Uri(fetch).LocalPath));
+            var repeat = int.TryParse(Arg(args, "--repeat"), out var rp) ? Math.Max(1, rp) : 1;
+            var samples = new List<(double Ms, long Bytes)>();
+            for (var i = 0; i < repeat; i++)
+            {
+                var dotMc = Path.Combine(Path.GetTempPath(), "sc-fetch-" + Guid.NewGuid().ToString("N")[..8]);
+                Directory.CreateDirectory(dotMc);
+                var settings = new LauncherSettings { DotMinecraft = dotMc, DownloadSource = "auto" };
+                var service = new DownloadService(() => settings) { Log = repeat == 1 ? Console.WriteLine : null };
+                var dest = Path.Combine(dotMc, Path.GetFileName(new Uri(fetch).LocalPath));
+                var sw = Stopwatch.StartNew();
+                try
+                {
+                    await service.DownloadFileAsync(fetch, dest, null, ct: default);
+                    sw.Stop();
+                    var bytes = new FileInfo(dest).Length;
+                    samples.Add((sw.Elapsed.TotalMilliseconds, bytes));
+                    if (repeat == 1) Console.WriteLine($"OK {bytes} bytes -> {dest}");
+                    else Console.WriteLine($"第 {i + 1} 次：{sw.Elapsed.TotalMilliseconds,7:F0} ms  {bytes / 1024.0 * 1000 / sw.Elapsed.TotalMilliseconds,6:F0} KB/s");
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"FAIL {ex.GetType().Name}: {ex.Message}");
+                    return 1;
+                }
+                finally { try { Directory.Delete(dotMc, true); } catch { } }
+            }
+            if (samples.Count > 1)
+            {
+                var median = samples.OrderBy(s => s.Ms).ElementAt(samples.Count / 2);
+                Console.WriteLine($"中位：{median.Ms:F0} ms  {median.Bytes / 1024.0 * 1000 / median.Ms:F0} KB/s"
+                                  + $"（最快 {samples.Min(s => s.Ms):F0} ms / 最慢 {samples.Max(s => s.Ms):F0} ms）");
+            }
+            return 0;
+        }
+
+        // Java 下载排障：--java <major> 真跑一次「解析地址 → 下载 → 解压」
+        var javaMajorArg = Arg(args, "--java");
+        if (javaMajorArg is not null)
+        {
+            var major = int.Parse(javaMajorArg);
+            var dotMc2 = Path.Combine(Path.GetTempPath(), "sc-java-" + Guid.NewGuid().ToString("N")[..8]);
+            Directory.CreateDirectory(dotMc2);
+            var settings2 = new LauncherSettings { DotMinecraft = dotMc2, DownloadSource = "auto" };
+            var download2 = new DownloadService(() => settings2);
+            var java2 = new JavaService(download2);
             try
             {
-                await service.DownloadFileAsync(fetch, dest, null, ct: default);
-                Console.WriteLine($"OK {new FileInfo(dest).Length} bytes -> {dest}");
-                return 0;
+                var mirror = await TemurinMirror.TryGetUrlAsync(major, PlatformInfo.AdoptiumOs, PlatformInfo.AdoptiumArch);
+                Console.WriteLine($"镜像地址：{mirror ?? "(无)"}");
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var exe = await java2.DownloadRuntimeAsync(major, null, CancellationToken.None);
+                sw.Stop();
+                Console.WriteLine($"OK {exe}  {sw.Elapsed.TotalSeconds:F1}s");
             }
             catch (Exception ex)
             {
                 Console.WriteLine($"FAIL {ex.GetType().Name}: {ex.Message}");
                 return 1;
             }
-            finally { try { Directory.Delete(dotMc, true); } catch { } }
+            finally { try { Directory.Delete(dotMc2, true); } catch { } }
+        }
+
+        // 整合包排障：--pack <路径> 直接跑识别 / 预览 / Modrinth 索引解析
+        var pack = Arg(args, "--pack");
+        if (pack is not null)
+        {
+            Console.WriteLine($"文件：{pack}");
+            if (!File.Exists(pack))
+            {
+                Console.WriteLine("不存在");
+                return 1;
+            }
+            Console.WriteLine($"大小：{new FileInfo(pack).Length / 1048576.0:F1} MB");
+            Console.WriteLine($"扩展名可导入={ModPackDetector.IsArchive(pack)} 魔数可导入={ModPackDetector.LooksLikeArchive(pack)}");
+            Console.WriteLine("布局：" + ModPackDetector.DescribeLayout(pack, 25));
+            var probe = ModPackDetector.Detect(pack);
+            Console.WriteLine(probe is null
+                ? "识别：失败（没有任何清单，也不是裸内容包）"
+                : $"识别：{probe.Format}，根={(probe.Root ?? "(包根)")}");
+            if (probe?.Format == ModPackFormat.Modrinth)
+            {
+                var tmp = Path.Combine(Path.GetTempPath(), "sc-pack-" + Guid.NewGuid().ToString("N")[..8]);
+                Directory.CreateDirectory(tmp);
+                try
+                {
+                    var settings0 = new LauncherSettings { DotMinecraft = tmp, DownloadSource = "auto" };
+                    var info = new MrPackInstallerService(new DownloadService(() => settings0)).ReadPackageInfo(pack);
+                    Console.WriteLine($"Modrinth：{info.Name} v{info.VersionId} mc={info.GameVersion}");
+                    Console.WriteLine($"  依赖：{string.Join("，", info.Dependencies.Select(kv => kv.Key + "=" + kv.Value))}");
+                    Console.WriteLine($"  索引文件 {info.DownloadFileCount} 个（{info.TotalBytes / 1048576.0:F1} MB），覆盖文件 {info.OverrideFileCount} 个");
+
+                    if (args.Contains("--install"))
+                    {
+                        // 真跑一遍安装（只覆盖文件那一半；加载器联动要 App 层服务，这里不碰）
+                        var root = Path.Combine(tmp, "versions", "packtest");
+                        Directory.CreateDirectory(root);
+                        var sw = System.Diagnostics.Stopwatch.StartNew();
+                        var svc = new MrPackInstallerService(new DownloadService(() => settings0));
+                        var res = await svc.InstallAsync(pack, settings0, root);
+                        sw.Stop();
+                        Console.WriteLine($"安装完成：{sw.Elapsed.TotalSeconds:F1}s，下载 {res.DownloadedFiles} 个，"
+                                          + $"mc={res.GameVersion}，deps={string.Join(",", res.Dependencies.Select(kv => kv.Key + "=" + kv.Value))}");
+                        var files = Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories).Count();
+                        var mb = new DirectoryInfo(root).EnumerateFiles("*", SearchOption.AllDirectories)
+                            .Sum(f => f.Length) / 1048576.0;
+                        Console.WriteLine($"落盘：{files} 个文件 / {mb:F1} MB");
+                        foreach (var d in Directory.EnumerateDirectories(root).Take(20))
+                            Console.WriteLine("  " + Path.GetFileName(d));
+                    }
+                }
+                finally { try { Directory.Delete(tmp, true); } catch { } }
+            }
+            return 0;
         }
 
         var version = Arg(args, "--version") ?? "1.20.1";

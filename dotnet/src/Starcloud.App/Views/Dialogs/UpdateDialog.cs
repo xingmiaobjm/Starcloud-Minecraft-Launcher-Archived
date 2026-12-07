@@ -31,13 +31,14 @@ internal static class UpdateDialog
         var maxHeight = Math.Clamp(root.Size.Height * 0.8, 320, 620);
 
         // ── 遮罩 ──
+        // mask 只能挂在下方 layer 里。曾经这里还建了一个 maskPopup 并设置 Child = mask，
+        // 元素有了父级后再 layer.Children.Add(mask) 会抛 0x800F1000（检查更新即崩溃）。
         var mask = new Border
         {
             Width = root.Size.Width,
             Height = root.Size.Height,
             Background = new SolidColorBrush(Windows.UI.Color.FromArgb(140, 0, 0, 0)),
         };
-        var maskPopup = new Popup { Child = mask, XamlRoot = root, IsLightDismissEnabled = false };
 
         // ── 卡片 ──
         var title = new TextBlock
@@ -75,7 +76,7 @@ internal static class UpdateDialog
                 Text = notes,
                 FontSize = 12,
                 TextWrapping = TextWrapping.Wrap,
-                Foreground = ThemeBrush("TextFillColorSecondaryBrush"),
+                Foreground = ThemeBrush(root, "TextFillColorSecondaryBrush"),
                 Visibility = string.IsNullOrWhiteSpace(notes) ? Visibility.Collapsed : Visibility.Visible,
             },
         };
@@ -85,7 +86,7 @@ internal static class UpdateDialog
             Text = Loc.T("更新期间启动器会自动关闭，完成后自动重启。"),
             FontSize = 12,
             TextWrapping = TextWrapping.Wrap,
-            Foreground = ThemeBrush("TextFillColorSecondaryBrush"),
+            Foreground = ThemeBrush(root, "TextFillColorSecondaryBrush"),
         };
 
         var status = new TextBlock
@@ -93,7 +94,7 @@ internal static class UpdateDialog
             FontSize = 12,
             TextWrapping = TextWrapping.Wrap,
             Visibility = Visibility.Collapsed,
-            Foreground = ThemeBrush("TextFillColorSecondaryBrush"),
+            Foreground = ThemeBrush(root, "TextFillColorSecondaryBrush"),
         };
         var bar = new ProgressBar { Minimum = 0, Maximum = 100, Visibility = Visibility.Collapsed };
 
@@ -147,15 +148,19 @@ internal static class UpdateDialog
         {
             Width = width,
             MaxHeight = maxHeight,
-            Background = (Brush)Application.Current.Resources["SolidBackgroundFillColorBaseBrush"],
-            BorderBrush = (Brush)Application.Current.Resources["CardStrokeColorDefaultBrush"],
+            Background = ThemeBrush(root, "SolidBackgroundFillColorBaseBrush"),
+            BorderBrush = ThemeBrush(root, "CardStrokeColorDefaultBrush"),
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(8),
             Padding = new Thickness(28, 22, 28, 18),
             Child = cardGrid,
         };
 
-        var layer = new Grid();
+        var layer = new Grid
+        {
+            // Popup 的内容树不继承窗口主题（默认按 Dark 解析），显式跟随宿主实际主题
+            RequestedTheme = (root.Content as FrameworkElement)?.ActualTheme ?? ElementTheme.Light,
+        };
         layer.Children.Add(mask);
         layer.Children.Add(card);
 
@@ -266,6 +271,15 @@ internal static class UpdateDialog
         layerPopup.IsOpen = true;
     }
 
-    private static Brush? ThemeBrush(string key) =>
-        Application.Current.Resources.TryGetValue(key, out var v) ? v as Brush : null;
+    /// <summary>按弹窗宿主元素的实际主题取画刷：Application 索引器可能落到 Dark/Default
+    /// 字典，浅色主题下卡片会变深色（与 MainWindow.ThemedBrush 同口径）。</summary>
+    private static Brush? ThemeBrush(XamlRoot root, string key)
+    {
+        var want = ((root.Content as FrameworkElement)?.ActualTheme ?? ElementTheme.Light).ToString();
+        foreach (var d in Application.Current.Resources.MergedDictionaries)
+            if (d.ThemeDictionaries.TryGetValue(want, out var v) &&
+                v is ResourceDictionary rd && rd.TryGetValue(key, out var b) && b is Brush br)
+                return br;
+        return Application.Current.Resources.TryGetValue(key, out var f) && f is Brush fb ? fb : null;
+    }
 }

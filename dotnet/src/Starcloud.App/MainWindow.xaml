@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <Window
     x:Class="Starcloud.App.MainWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -100,6 +100,7 @@
                     beh:HoverShadowBehavior.IsEnabled="True"
                     beh:HoverShadowBehavior.GlowRadius="16"
                     beh:HoverShadowBehavior.SurfaceGlow="True"
+                    beh:HoverShadowBehavior.AmbientEnabled="False"
                     beh:HoverShadowBehavior.Carrier="{Binding ElementName=NovaShadow}"
                      loc:Loc.Name="Nova 助手"
                     loc:Loc.Tip="Nova：待命"
@@ -143,6 +144,7 @@
                      beh:HoverShadowBehavior.IsEnabled="True"
                      beh:HoverShadowBehavior.GlowRadius="16"
                      beh:HoverShadowBehavior.SurfaceGlow="True"
+                     beh:HoverShadowBehavior.AmbientEnabled="False"
                      beh:HoverShadowBehavior.Carrier="{Binding ElementName=TaskCenterShadow}"
                       loc:Loc.Name="调度中心" loc:Loc.Tip="调度中心"
                      Click="TaskCenterBtn_Click">
@@ -186,6 +188,7 @@
                    beh:HoverShadowBehavior.IsEnabled="True"
                    beh:HoverShadowBehavior.GlowRadius="16"
                    beh:HoverShadowBehavior.SurfaceGlow="True"
+                   beh:HoverShadowBehavior.AmbientEnabled="False"
                    beh:HoverShadowBehavior.Carrier="{Binding ElementName=AccountShadow}"
                     loc:Loc.Name="个人中心"
                     loc:Loc.Tip="个人中心"

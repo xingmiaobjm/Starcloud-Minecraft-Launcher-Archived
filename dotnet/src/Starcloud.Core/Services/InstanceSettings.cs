@@ -423,6 +423,37 @@ public static class InstanceLayout
     }
 
     /// <summary>
+    /// 把实例挂到加载器版本上（实例 JSON 的 inheritsFrom 指向 <paramref name="loaderId"/>）。
+    /// <para>加载器抽屉装 Forge/NeoForge 的收尾：Fabric 走 targetId 直接合并进实例，
+    /// 而 Forge 官方安装器不支持自定义目录，只会装出独立的 <c>versions/&lt;mc&gt;-forge-&lt;build&gt;</c>
+    /// ——不挂链的话用户起的实例名（如 <c>1.20.1-forge</c>）就还是纯原版，
+    /// 版本详情页判成「Mod 在当前版本不可用」。</para>
+    /// <para>只改 inheritsFrom 一个字段，实例 JSON 的其余内容（starcloudBaseVersion、
+    /// 原版库列表等）原样保留；实例 JSON 不存在时不做任何事。</para>
+    /// </summary>
+    public static void AttachInheritedVersion(string dotMc, string instanceId, string loaderId)
+    {
+        if (string.IsNullOrWhiteSpace(instanceId) || string.IsNullOrWhiteSpace(loaderId)) return;
+        if (string.Equals(instanceId, loaderId, StringComparison.OrdinalIgnoreCase)) return;
+        try
+        {
+            var jsonPath = Path.Combine(dotMc, "versions", instanceId, $"{instanceId}.json");
+            if (!File.Exists(jsonPath)) return;
+            if (JsonNode.Parse(File.ReadAllText(jsonPath)) is not JsonObject obj) return;
+            obj["inheritsFrom"] = loaderId;
+            File.WriteAllText(jsonPath, obj.ToJsonString(new JsonSerializerOptions
+            {
+                WriteIndented = true,
+                Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+            }));
+        }
+        catch (Exception ex)
+        {
+            LauncherLog.Write("forge", $"实例挂接加载器失败（{instanceId} → {loaderId}）：{ex.Message}");
+        }
+    }
+
+    /// <summary>
     /// 把版本 JSON 的 id 改成目录名（改名、复制、同名多份安装共用）。
     /// <para>安装副本时目录是 <c>1.20.1-2</c>，下载到的 JSON 里 id 仍是 <c>1.20.1</c>；
     /// 不同步的话详情页与启动器读到的还是原版号，副本看起来就像「没有自己的名字」。</para>

@@ -1,4 +1,4 @@
-// Java 管理：系统检测 + Adoptium 下载解压（数据根/java/<major>；Windows zip，unix tar.gz）
+﻿// Java 管理：系统检测 + Adoptium 下载解压（数据根/java/<major>；Windows zip，unix tar.gz）
 
 using System.Diagnostics;
 using System.IO.Compression;
@@ -380,25 +380,40 @@ public sealed class JavaService
         {
             LauncherPaths.EnsureDataDir();
             string url;
-            try
+            // ① 国内镜像优先：Temurin 的包本体在 GitHub，直连常被拒（"目标计算机积极拒绝 github.com:443"），
+            //    清华镜像的目录页不走 GitHub，实测稳定可达。
+            var mirror = await TemurinMirror.TryGetUrlAsync(majorVersion,
+                PlatformInfo.AdoptiumOs, PlatformInfo.AdoptiumArch, ct);
+            if (mirror is { Length: > 0 })
             {
-                url = await _downloader.GetAdoptiumDownloadUrlAsync(majorVersion, ct);
+                url = mirror;
+                LauncherLog.Write("java", $"Java {majorVersion}：使用国内镜像（Temurin）");
             }
-            catch (OperationCanceledException) { throw; }
-            catch (Exception ex)
+            else
             {
-                // Adoptium 没有这个大版本（新版本 GA 前后常见，用户看到的「找不到可用版本」
-                // 就是这里抛的）：换龙井（Alibaba Dragonwell 的 GitHub Release）兜底
-                LauncherLog.Write("java", $"Adoptium 无 Java {majorVersion}（{ex.Message}），尝试龙井…");
-                url = await GetDragonwellUrlAsync(majorVersion, ct)
-                    ?? throw new InvalidOperationException(
-                        $"找不到可用的 Java {majorVersion} 运行时（Temurin 与龙井都没有）");
+                try
+                {
+                    url = await _downloader.GetAdoptiumDownloadUrlAsync(majorVersion, ct);
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception ex)
+                {
+                    // Adoptium 没有这个大版本（新版本 GA 前后常见，用户看到的「找不到可用版本」
+                    // 就是这里抛的）：换龙井（Alibaba Dragonwell 的 GitHub Release）兜底
+                    LauncherLog.Write("java", $"Adoptium 无 Java {majorVersion}（{ex.Message}），尝试龙井…");
+                    url = await GetDragonwellUrlAsync(majorVersion, ct)
+                        ?? throw new InvalidOperationException(
+                            $"找不到可用的 Java {majorVersion} 运行时（Temurin 与龙井都没有）");
+                }
             }
 
             taskCenter.Update(dlTask, detail: "已取得下载地址，开始下载…");
             var archivePath = Path.Combine(LauncherPaths.JavaDir,
                 $"java-{majorVersion}{PlatformInfo.JavaArchiveExtension}");
-            await _downloader.DownloadFileAsync(url, archivePath, null, 3, ct);
+            // 龙井的安装包托管在 GitHub Releases（github.com）：国内网络/代理半开时直连会被拒
+            //（issue 反馈的「由于目标计算机积极拒绝（github.com:443）」就是这里）。
+            // 与陶瓦核心同样的做法：先试 gh 镜像前缀，失败再直连；全失败才报错。
+            await DownloadWithMirrorsAsync(_downloader, url, archivePath, ct);
             taskCenter.Update(dlTask, detail: "下载完成，解压安装中…");
             var dest = Path.Combine(LauncherPaths.JavaDir, majorVersion.ToString());
             if (Directory.Exists(dest)) Directory.Delete(dest, recursive: true);
@@ -419,8 +434,49 @@ public sealed class JavaService
         catch (Exception ex)
         {
             taskCenter.Fail(dlTask, ex.Message);
-            throw;
+            // 启动页直接显示 ex.Message：给一句能看懂、带动作的话，而不是裸的 SocketException
+            throw new InvalidOperationException(
+                $"自动下载 Java {majorVersion} 失败：{ex.Message}。"
+                + "启动器会先试 Temurin（Adoptium），失败后兜底龙井（安装包在 GitHub Releases）；"
+                + "连不上 GitHub 时请检查代理/加速器是否正常，或在设置里手动指定已安装的 Java。", ex);
         }
+    }
+
+    /// <summary>
+    /// 下载 Java 归档；GitHub 域名先走 gh 镜像前缀，再直连。
+    /// <para>ghfast.top / gh-proxy.com 只改写 github.com 的下载路径（前缀 + 原地址），
+    /// 对非 GitHub 地址原样放行；每个候选失败换下一个，全失败抛最后一个错误。</para>
+    /// </summary>
+    internal static async Task DownloadWithMirrorsAsync(DownloadService downloader, string url,
+        string dest, CancellationToken ct)
+    {
+        var candidates = new List<string>();
+        if (url.Contains("github.com/", StringComparison.OrdinalIgnoreCase) ||
+            url.Contains("githubusercontent.com/", StringComparison.OrdinalIgnoreCase))
+        {
+            candidates.Add("https://ghfast.top/" + url);
+            candidates.Add("https://gh-proxy.com/" + url);
+        }
+        candidates.Add(url);
+
+        Exception? last = null;
+        foreach (var candidate in candidates)
+        {
+            try
+            {
+                await downloader.DownloadFileAsync(candidate, dest, null, 3, ct);
+                if (candidate != url)
+                    LauncherLog.Write("java", $"GitHub 直连失败/未试，已通过镜像下载：{candidate}");
+                return;
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex)
+            {
+                last = ex;
+                LauncherLog.Write("java", $"下载候选失败（换下一个）：{candidate} → {ex.Message}");
+            }
+        }
+        throw last ?? new InvalidOperationException("没有可用的下载地址");
     }
 
     /// <summary>龙井兜底：alibaba/dragonwell&lt;major&gt; 的 latest release 里挑平台压缩包。</summary>
